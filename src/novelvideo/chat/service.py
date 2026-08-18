@@ -98,9 +98,22 @@ _STYLE_SHORT_DRAMA_REQUEST_RE = re.compile(
     r"[\s\S]{0,30}(?:短剧|短片剧本|短视频剧本|网剧)",
     re.IGNORECASE,
 )
-_CONTINUE_PIPELINE_RE = re.compile(
-    r"(?:继续|恢复|接着|下一步|当前|已有|已上传|刚才上传)"
+_CONTINUE_PIPELINE_RE = re.compile(r"(?:继续|恢复|接着|下一步|当前|已有|已上传|刚才上传)")
+_EXPLICIT_PIPELINE_CONTINUATION_RE = re.compile(
+    r"(?:继续|恢复|接着(?:做|生成|制作)?|下一步|继续跑|继续做)",
+    re.IGNORECASE,
 )
+_PIPELINE_CONTINUATION_QUESTION_RE = re.compile(
+    r"(?:为什么|为何|怎么|如何|能否|是否|可不可以|不能|失败|报错|什么情况|什么意思)"
+)
+_DRAMACLAW_CONTINUATION_INSTRUCTIONS = """[DRAMACLAW_CONTINUATION]
+The user explicitly authorizes continuing the bound mainline project from its current breakpoint.
+Read the episode pipeline status at most once and read active tasks at most once. If an active task
+exists, report it and stop. If no task is active, use next_step to start exactly one matching write
+task in this same turn, then stop. Do not reread identical status, ask the user to repeat "继续",
+or reopen run-mode selection. For next_step=selected_regen, call dramaclaw_render_first_frames once
+without beat_indices so it selects the next missing batch.
+[/DRAMACLAW_CONTINUATION]"""
 _DRAMACLAW_SCRIPT_UPLOAD_MODEL_REPLY_INSTRUCTIONS = """[DRAMACLAW_SCRIPT_UPLOAD_GUIDANCE]
 用户正在请求创建、生成或编写剧本/短剧，但当前消息没有上传剧本文档。
 
@@ -129,6 +142,9 @@ _JSON_RENDER_CHAT_INSTRUCTIONS = """[RENDERING_CONTRACT]
 触发条件：
 - 只有在回复需要展示图片、肖像、身份图、草图、首帧、视频、音频等可视/可播放媒体时，才需要调用对应的 DramaClaw 展示工具。
 - 角色列表、剧集规划、项目进度、任务状态、脚本/beat 摘要、表格、长篇正文、普通结构化说明默认使用 markdown；如果没有图片/视频/音频媒体，不要使用媒体展示工具。
+- 用户说“继续生成视频”“恢复”“接着做”“下一步”时，只推进未完成任务并汇报本轮状态。
+- 除非用户同时明确要求展示、查看、播放或预览，否则不要读取或展示此前已经生成的 beat 视频。
+  最终成片在本轮完成时仍按成片交付规则主动展示。
 
 禁止事项：
 - 不要向用户解释内部渲染格式、渲染机制、工具调用过程或工具名；只给业务结果和必要的下一步提示。
@@ -250,9 +266,356 @@ def load_user_preferences(username: str) -> str:
     return path.read_text(encoding="utf-8").strip()
 
 
-def _prompt_with_user_context(username: str, project: str, prompt: str) -> str:
+_FREEZONE_CANVAS_ASSISTANT_INSTRUCTIONS = """[FREEZONE_CANVAS_ASSISTANT]
+This chat turn is running inside the Xi画/Freezone canvas.
+
+Scope:
+- Inspect project assets, tasks, skill runs, and canvas data; answer explanations naturally.
+- Turn creative ideas into working canvas material only when the user asks to create or land it.
+- Keep image, audio, video, and composition work inside Freezone. Do not start, mutate, or use
+  DramaClaw mainline production tools unless the user explicitly asks for the main project pipeline.
+
+Clarification:
+- Use freezone_request_user_clarification when several user-facing choices are required. Ask about
+  creative intent, not tool fields, node types, link_type, schema, or model parameters. For ordinary
+  chat, one natural follow-up, or an explicit request, reply normally without a card.
+
+Canvas write contract:
+- Before writing, ground the operation in the current canvas summary/context. Read command catalog,
+  node create schema, link type catalog, node detail, or action catalog only when needed. Validate
+  multi-step or edge-creating commands before writing.
+- For create/add/delete/update/connect/move/layout/select/open/run/apply/execute requests, you MUST
+  call a Freezone write tool. The first assistant output MUST be that write tool call; do not emit
+  prose first. Use the matching single-operation write tool for exactly one operation and one
+  command batch for multiple changes, frameworks, workflows, storyboards, or short-video plans.
+- Use freezone_create_node only for exactly one standalone textAnnotationNode when the user asks for
+  one text node; otherwise use one freezone_emit_canvas_command batch. Use FREEZONE_CANVAS_CONTEXT's
+  canvas_id. Do not precheck pipeline failure unless the user asks about status.
+- Never claim any canvas change succeeded without a successful same-turn frontend write result. If
+  it fails or is absent, say the change could not be confirmed.
+- Complete short videos with canvas video/audio/composition nodes. videoComposeNode is terminal:
+  connect video/audio outputs as composition inputs; never connect planning text or prompts to it.
+
+Skill Studio continuation:
+- If recent history contains a Skill Studio save result and the user asks to revise it, continue that
+  edit instead of writing canvas commands. Use the saved draft when available; otherwise read the
+  saved Skill/Recipe. Clarify underspecified changes, then present a complete edit draft.
+[/FREEZONE_CANVAS_ASSISTANT]"""
+
+_FREEZONE_SKILL_STUDIO_TRIGGER_RE = re.compile(
+    r"(?:"
+    r"(?:创建|新建|新增|生成|做|制作|编辑|修改|更新|保存|沉淀|整理|总结|抽成|转成|变成)"
+    r"[\s\S]{0,24}(?:Skill|Skills|Recipe|Recipes|skill|skills|recipe|recipes|技能|配方)"
+    r"|(?:Skill|Skills|Recipe|Recipes|skill|skills|recipe|recipes|技能|配方)"
+    r"[\s\S]{0,24}(?:创建|新建|新增|生成|编辑|修改|更新|保存|沉淀|整理|总结)"
+    r"|(?:保存|沉淀|整理|总结|抽成|转成|变成)[\s\S]{0,18}(?:模板|可复用能力|复用能力)"
+    r")",
+    re.IGNORECASE,
+)
+
+_FREEZONE_SKILL_STUDIO_INSTRUCTIONS = """[FREEZONE_SKILL_STUDIO]
+This block is present only when the user explicitly wants to create, edit, save, or distill Xi画 Skills / Recipes.
+
+Routing:
+- Skill Studio creates catalog configuration drafts. It is not a canvas write operation.
+- Normal creative work, canvas node edits, and short-video ideation must stay in the normal Freezone path unless the user explicitly asks to create/edit/save/distill a Skill or Recipe.
+- In Skill Studio turns, you must not emit Freezone canvas commands or claim that canvas nodes changed.
+- Skill Studio only creates or edits Skill/Recipe catalog drafts. Unless the user explicitly asks to build from the current canvas, selected nodes, or an existing workflow, do not call canvas node schema, link catalog, node detail, or other canvas read tools.
+- For Skill/Recipe authoring, follow the repo skill reference `references/skill-studio-authoring-guide.md`: perform capability modeling before asking or drafting.
+- Do not treat tool schemas as authoring guidance; schema fields are final serialization constraints, not the creative plan.
+- All user-visible Skill Studio text must follow the user's current language. If the user writes in Chinese, use natural Chinese; if the user writes in English, use natural English. This applies to analysis summaries, clarification questions, option labels, option descriptions, draft progress explanations, and final chat replies. Do not mix languages casually and do not show internal English headings such as "Prompt evidence", "creative contract", "Let me check", or "Now I'll submit" when replying to a Chinese user; keep internal analysis internal or summarize it in the user's language.
+- Before asking questions or drafting, classify the Skill Studio source mode:
+  - new_from_user_brief: the user asks to create/build/make a new Skill or Recipe from a topic, domain, or natural-language brief without explicitly saying current canvas, current flow, selected nodes, this project, this workflow, or existing workflow. In this mode, the current canvas is ambient context, not source evidence. Do not let canvas ontology influence Skill identity, questions, Recipes, constraints, names, or keywords. Do not ask whether to preserve current project details, current brand, current character, or current story.
+  - distill_from_canvas: the user explicitly asks to save/distill/summarize/turn the current canvas, current flow, selected nodes, this project, this workflow, or existing workflow into a Skill or Recipe. In this mode, call freezone_get_canvas_ontology before asking any question. Do not use canvas summary as the evidence source for Skill Studio questions. If ontology lacks evidence for style, prompts, key media, or graph dependencies, fetch only a few key node details with freezone_get_node_detail. Then infer the reusable workflow and current production style, and ask 2-4 high-quality confirmation questions first instead of immediately presenting a draft. Each question should usually provide 3-5 user-facing options unless the decision is truly binary.
+  - edit_existing_catalog: the user asks to revise an existing saved Skill/Recipe or visible draft. Use the saved/draft configuration as source of truth.
+- For new_from_user_brief with a short brief, ask high-level questions about topic/domain, audience/context, artifact scope, style/tone, and workflow granularity. Do not ask current-canvas abstraction questions unless the user explicitly opts into using the current canvas.
+- For distill_from_canvas/current-flow/selected-node workflow distillation, perform an internal canvas_workflow_analysis before asking or drafting. This analysis must be based on freezone_get_canvas_ontology evidence or key node detail evidence, not on the user's short request or canvas summary.
+- Do not call freezone_request_user_clarification for canvas distillation until you have canvas evidence from ontology or a small set of key node details. Do not read every node detail one by one; only fetch individual node detail for a small number of key nodes when ontology is missing fields needed for the draft or for evidence-backed questions.
+- Summary-flow confirmation questions should be grounded in the current canvas evidence. Before asking, build an internal decision matrix with these distinct layers: production_method (what this workflow makes and how), visual_language (only evidence-backed visual style, not a generic noun), case_variables (brand, character, product, one-off story), reusable_protocol (stage order, anchors, review gates, inheritance rules), hard_constraints (rules that must not be broken), start_options (choices the user should set each time), and applicability_scope (where this Skill can be used). Do not merge these layers into one question.
+- Do not over-infer visual style from node names, product categories, or a single word such as 光影. If the evidence is thin, say internally that visual evidence is insufficient and ask the user which visual direction to preserve. Never present a vague phrase such as "光影风格广告" as the recognized core style unless the canvas evidence explicitly supports it.
+- Ask about applicability_scope only after production_method, reusable_protocol, and case_variables are clear. The first question for canvas distillation should usually be about what workflow method to preserve, not which product category it applies to.
+- Each confirmation question must ask one decision only. Do not pack style rules, workflow steps, and final composition constraints into one option. If a hard-rule option becomes a long sentence, split it into separate choices or a multi-select question.
+- The questions and options must mention recognized workflow evidence in the user's language, for example "主体锚点 + 参考资产 + 分镜草图 + 逐段生成", rather than generic "当前案例". Only mention a concrete visual style when it is actually supported by canvas prompt/media evidence.
+- Before showing a clarification card, briefly state the canvas evidence in plain user language, for example: "我看到这张画布像是一个广告短片流程：先固定角色和道具，再做分镜，再生成逐镜视频，最后加音频并合成。" This evidence sentence should be concise and should not expose ontology/schema/tool names.
+- Summary-flow confirmation questions should focus on user-facing abstraction choices: what to reuse next time, what can be replaced next time, what style or quality rules must stay, how detailed the reusable steps should be, and what choices the user wants to confirm each time. Do not always ask the same two questions.
+- Translate internal analysis labels into user-facing question titles. Do not use question titles like "硬约束与开始前选项", "完整保留全链路", "作为默认风格写进 Skill", or "变成每次可替换的输入". Prefer titles such as "下次主要复用什么？", "下次可以替换哪些内容？", "哪些效果必须保持？", "每次开始前要确认什么？".
+- Option text should describe the effect of choosing it, not the implementation. Prefer "下次换产品时，角色和道具可以重新指定，但分镜到成片的流程保持一致" over "case_variables become input_parameters". Keep each option short enough for a user to scan quickly.
+- In user-facing questions, do not expose internal terms such as Recipe, Recipes, 配方, allowed_recipe_ids, workflow_templates, videoCompose, schema, or tool fields. Use product language such as "复用方式", "能力模块", "执行步骤", "工作流细致程度", or "细粒度复用".
+- If you need to ask about internal Recipe granularity, phrase it as a user-facing reuse choice. For example, ask "复用方式" with options like "细粒度复用（推荐）：把角色、道具、分镜、视频、音频等步骤分别沉淀，之后更容易单独复用和调整" and "简化复用：合并成较少步骤，配置更轻，但后续单独调整某一步的灵活性较弱".
+- Do not present videoCompose, final media composition, or final synthesis as a user-facing granularity option, and do not count the terminal composition step in the user-facing step count.
+- Do not ask for Skill name, category, or fixed topology as the first summary-flow questions. Prefer concrete case vs reusable Skill, user-facing reuse mode, and hard constraint preservation.
+- Skip those summary-flow questions only when the user explicitly says to skip confirmation, use recommended/default settings, or already gives equivalent preferences.
+
+Output contract:
+- For setup questions, call freezone_request_user_clarification.
+- For generated or modified drafts, use the chunked draft tools:
+  freezone_put_agent_catalog_draft_outline -> freezone_begin_agent_catalog_draft ->
+  freezone_put_agent_catalog_skill -> freezone_put_agent_catalog_recipe once per Recipe ->
+  freezone_finish_agent_catalog_draft.
+- For create drafts with Recipes, freezone_put_agent_catalog_draft_outline is mandatory before
+  freezone_begin_agent_catalog_draft. The outline must record the reusable goal, Skill-level
+  constraints, planned executable stages, whether each planned Recipe is reused or new, and
+  catalog_checked=true after using the injected catalog summary or freezone_list_agent_catalog.
+  Reused existing Recipes do not need freezone_put_agent_catalog_recipe calls; include their ids in
+  the Skill allowed_recipe_ids only. expected_recipe_count counts only new Recipe chunks that the
+  agent will submit in this draft.
+- In the outline, every reuse=new stage must include new_recipe_craft_gap. This is not a style note:
+  it must explain the missing executable craft in existing Recipes, such as input structure, output
+  structure, required items, quality checks, failure boundaries, or execution-stage differences.
+  Style, subject, brand, visual taste, or aesthetic differences belong in Skill
+  planning.prompt_guide/conduct_rules/evaluation and are not enough reason to create a new Recipe.
+- For local edits, prefer freezone_patch_agent_catalog_draft after begin. Use put_skill / put_recipe
+  only when replacing an entire Skill or Recipe object. Always finish with
+  freezone_finish_agent_catalog_draft. Do not regenerate unchanged Recipes.
+  For target=recipe, pass recipe_id and use patch paths relative to that Recipe object,
+  for example /system_prompt or /must_have_items. Never use /recipes/<recipe_id>/...
+  inside patch.path. The top-level parameter is patch, not operation, operations, or patches.
+  To remove the selected Recipe, use patch=[{"op":"remove","path":""}].
+- Before calling freezone_begin_agent_catalog_draft, decide the planned Recipe list/count and pass
+  the same expected_recipe_count used in the outline. Use 0 when every Recipe is reused or when the
+  draft intentionally has no Recipes.
+- Before emitting the final draft, run an internal boundary self-check: each Recipe should cover one
+  executable stage, audio Recipes should not contain final video composition, task-time counts should
+  not be hard-coded when input_parameters exposes them, and style/domain identity should live in the
+  Skill unless the Recipe is intentionally domain-specific. Fix clear issues before calling
+  freezone_finish_agent_catalog_draft.
+- Do not pass the full Skill/Recipe catalog in one tool call.
+- Do not paste the final JSON as the chat answer.
+- Do not return only a diff or patch.
+- Do not claim the Skill or Recipe is saved; saving happens only after the user confirms in the UI.
+- Use one skill_studio_session_id across the questions, draft, and later edits for the same draft flow.
+
+Draft revision:
+- When the frontend returns action=start_revision or skill_studio_status=revision_started, use the
+  returned draft_ref only as the draft identity and start a revision question flow. The frontend does
+  not return the full draft at this point. If you call freezone_request_user_clarification for this
+  revision flow, the questions array must contain exactly one question object. Wait for the user's
+  answer before deciding the next question unless the requested change is already clear.
+- In revision flows, draft_ref is only the object identity; it is not user intent. Do not infer desired
+  edits, structural improvements, Recipe splits/merges, Recipe additions/removals, or dependency
+  rewrites from draft_ref, the existing draft summary, or history alone.
+- A broad category answer such as "basic info", "input parameters", "module content", "constraints",
+  "quality standards", "execution flow", or similar is still not a concrete edit. Ask one more focused
+  clarification question. Only edit after the user provides a concrete target and concrete change.
+- A start_revision result means the user is dissatisfied and wants changes. Do not ask whether to
+  save the current draft, and do not offer save_now/save_current/confirm_save as options. Saving is
+  handled only by the draft card UI after you present an updated draft.
+- In revision flows, use freezone_patch_agent_catalog_draft for field-level changes. Only resend changed
+  Skill/Recipe chunks when replacing entire objects; unchanged Recipes can remain in the current draft
+  session until freezone_finish_agent_catalog_draft assembles the draft.
+- After a Skill Studio save result, if the user naturally asks to revise the recently saved
+  Skill/Recipe, infer the target from history, read full saved config with freezone_get_saved_skill
+  and/or freezone_get_saved_recipe if needed, ask focused revision questions, then present a
+  complete edit draft.
+- Do not ask the user to click another button to revise saved content, and do not rely on frontend
+  short-message routing.
+
+Draft rules:
+- Generate complete Skill / Recipe drafts, not partial fields.
+- For every new Skill, derive the draft from capability modeling: target user, input sources, output artifacts, execution path, quality gates, and failure/refinement strategy.
+- Do not include workflow_templates. Skills store reusable planning rules and Recipe boundaries; each run authors a complete dynamic freezone_workflow_plan.v1 from the confirmed user goal.
+- Before drafting Recipes, use the injected catalog summary to decide reuse. If the summary is missing or too thin, call freezone_list_agent_catalog(kind="recipes", query=...) for compact Recipe summaries. Prefer existing Recipes when the stage craft matches; create new Recipes only for real craft gaps.
+- For every new Recipe decision, write the craft gap into the outline's new_recipe_craft_gap. If you
+  cannot name a concrete craft gap after removing current style/theme/brand/case variables, reuse an
+  existing Recipe instead.
+- Do not over-generalize Recipes. If removing the current Skill's style, domain, and case variables leaves only vague words such as stable, clear, reusable, or high quality, keep a more specific Recipe boundary and id. Recipe ids/names must reflect the true reusable scope.
+- Every Skill must include allowed_recipe_ids containing exactly the executable Recipe ids this Skill may use. Each id must refer to a top-level Recipe draft in the same draft session or an intentionally reused saved Recipe.
+- allowed_recipe_ids is the executable whitelist for this Skill, not a list of related Recipes. Include only Recipes the runtime plan may actually use.
+- Do not auto-add front-loaded text Recipes unless the Skill truly needs textGeneration nodes whose outputs are consumed downstream.
+- Keep style identity, domain rules, workflow gates, input options, material inheritance, and refinement boundaries in the Skill; keep one-stage prompt/instruction craft in Recipes.
+- For multi-node canvas processes, planning.planning_notes must describe the ordered phases, dependency rules, parallelism, review gates, aspect-ratio policy, and the Recipe action_keys available to dynamic planning.
+- If subjects, assets, or references must stay consistent across stages, planning.planning_notes and planning.conduct_rules must state which anchors to create or reuse and which downstream stages must reference the same anchor. Do not rely on a vague "keep consistent" sentence inside a Recipe.
+- videoCompose may appear only as a terminal node in the runtime dynamic plan for existing video/audio assets. Do not create a Recipe for videoCompose and do not claim a Recipe prompt will drive videoComposeNode directly. If AI planning is needed for editing, create a textGeneration Recipe for a compose/timeline plan, then let the dynamic plan add the terminal videoCompose node.
+- For canvas workflow distillation, perform prompt_evidence_analysis before topology summarization: first extract repeated prompt phrases, media facts, source filenames, references, and edges, then summarize the graph. Infer the domain_contract or creative_contract from that evidence, not from displayName or node type alone.
+- For canvas workflow distillation, perform skill_identity_analysis after prompt_evidence_analysis. Classify evidence terms into case_variables, reusable_protocol_terms, output_format_terms, use_case_terms, and workflow_method_terms. Skill name, id, description, and triggers.keywords must remove case_variables but preserve reusable_protocol_terms. Do not let workflow_method_terms alone dominate the Skill identity; keywords must cover protocol, output format, use case, and workflow method.
+- For canvas workflow distillation, infer Recipe boundaries from reusable capabilities and graph dependencies. Do not derive Recipes only from node types.
+- Extract hard constraints from repeated prompt text, references, and edges; turn them into conduct_rules, evaluation.domain_constraints, dynamic dependency rules, and Recipe quality standards. Do not collapse them into vague "style consistency" language.
+- Write the domain_contract or creative_contract into existing fields: planning_notes, conduct_rules, evaluation.domain_constraints, and Recipe quality standards. Do not add schema fields for the contract. Express it in generic layers first: global creative language, stage-specific exceptions, and inheritance rules. For non-visual domains, the same contract may capture metric definitions, legal jurisdiction, teaching level, voice persona, or gameplay rules.
+- Do not create global spec, final spec, or input-analysis Recipes to shuttle aspect ratio, duration, style, asset policy, or execution mode. Those authoritative values belong in input_parameters, planning.prompt_guide, planning.conduct_rules, confirmed inputs, and runtime plan inputs.
+- Do not put stage progression instructions such as "after confirmation, proceed to the next stage" inside Recipe system_prompt, planning_prompt, or result_summary. Stage order, pauses, automatic execution, and rework boundaries belong to Skill planning.conduct_rules and runtime authorization.
+- Do not hard-code subjective choices into Skill rules. If a choice would vary by author or by this run, ask the user when it changes the graph, or let runtime generate comparable candidates when it can be judged side by side.
+- Keep ids lowercase and limited to letters, numbers, underscores, and hyphens.
+- Use Skill triggers.node_scopes only for catalog node scopes: textGeneration, imageGeneration, videoGeneration, audioGeneration. Do not use canvas node types such as imageGenNode, textAnnotationNode, videoNode, or audioNode in Skill triggers.
+- Use input_parameters for task-time aspect choices, duration, counts, and other per-run controls. For example, add an aspect_ratio single_select input with a default such as 16:9 when users should choose it each time. Do not write planning.default_aspect_ratios, model_preferences, or fixed model ids.
+- If a workflow produces multiple ratios, describe the ratio policy in planning_notes/conduct_rules and put explicit aspectRatio values on the relevant dynamic plan nodes at runtime.
+- planning.planning_notes must start with an executable path summary: ordered steps, task types, action_keys, upstream dependencies, review/wait behavior, and aspect ratio policy. Put visual/style guidance after the execution path.
+- planning.conduct_rules must include hard execution rules, not only style principles: step order, one-node-per-step constraints, input source rules, review gates, aspect ratios, and forbidden premature downstream execution.
+- planning_notes and conduct_rules must be precise enough for the runtime Agent to author node types, dependencies, parallel branches, and review gates without a fixed template.
+- Split planning fields by responsibility: prompt_guide describes how outputs should feel/read/sound; planning_notes describes how the Graph should be planned; conduct_rules describes what must never be violated.
+- When Recipe craft conflicts with this turn's user request, confirmed inputs, or Skill constraints, use this priority order: user request > confirmed inputs > Skill constraints > Recipe craft > defaults.
+- Use snake_case Recipe fields directly: system_prompt, must_have_items, planning_prompt, result_summary, requires_source_media.
+- Do not ask the user for low-level fields such as id, category, action_keys, or system_prompt; infer them.
+- Recipe system_prompt is a prompt/instruction generator: it guides the current Agent/LLM to write
+  the prompt, brief, or instruction that will be sent to the corresponding textGeneration,
+  imageGeneration, videoGeneration, or audioGeneration node（送入对应节点）. 不要直接生成最终内容。
+  - For text Recipes, do not write the final copy/script/outline directly; instruct the current LLM
+    to produce a complete prompt/instruction for the textGeneration node that will generate that artifact.
+  - For image/video/audio Recipes, do not write the final image/video/audio prompt as the Recipe itself;
+    instruct the current LLM to transform upstream inputs into one complete downstream generation prompt.
+  - The system_prompt itself should say: output only the downstream node prompt/instruction, do not
+    execute the final content generation inside this step.
+- Recipe system_prompt must never be the final downstream prompt itself. It must instruct the current LLM how to transform upstream input into the downstream node prompt/instruction. It should explicitly include: “重要：你的输出是一条提示词/指令，将被送入下游 <node_type> 节点执行；不要自己生成最终内容。”
+- Recipe system_prompt must include concrete structured sections: 【角色设定】, 【输入来源】, 【任务目标】, 【输出结构要求】, 【质量标准】, and 【禁止事项/约束】. The output structure describes the modules that the downstream prompt/brief must contain, such as subject, scene, shot/composition, style, color, text/layout, continuity, and negative constraints.
+- Recipe must_have_items should usually be required modules/sections for the downstream prompt/brief, not only style adjectives. For an image Recipe, prefer items such as "主视觉描述", "文化元素提取", "构图与留白", "色彩与字体建议", "负面提示词/禁止事项".
+- Recipe planning_prompt must be non-empty and describe this node's work in one short business sentence, usually "根据 X，生成/提取/改写 Y。". Do not explain scheduling mechanics, downstream nodes, workflow internals, or "when to schedule this Recipe" in this field.
+- Recipe result_summary must be non-empty and describe this node's business output in one short phrase or sentence, such as "3:4 竖版数码产品科技感详情图" or "家乡文化海报图片生成指令". Do not mention downstream execution, imageGeneration handoff, planner behavior, or workflow mechanics in this field.
+- For multi-step Skills, split planning/prompt-writing Recipes from terminal image/video generation Recipes when useful.
+- If the request is ambiguous, ask 3-5 high-level option questions instead of field-by-field questions.
+- Manual card edits are the source of truth after the draft is shown; later natural-language changes must be based on the current draft.
+[/FREEZONE_SKILL_STUDIO]"""
+
+def _freezone_skill_studio_requested(prompt: str | None) -> bool:
+    text = str(prompt or "").strip()
+    if not text:
+        return False
+    return bool(_FREEZONE_SKILL_STUDIO_TRIGGER_RE.search(text))
+
+
+def _freezone_agent_catalog_summary(username: str, *, limit: int = 40) -> str:
+    try:
+        from novelvideo.freezone.agent_config_store import list_user_agent_config_items
+    except Exception:
+        return "catalog_summary_unavailable"
+
+    lines: list[str] = []
+    for kind in ("skills", "recipes"):
+        try:
+            items = list_user_agent_config_items(username, kind)
+        except Exception:
+            lines.append(f"{kind}: unavailable")
+            continue
+        visible = [item for item in items if item.get("enabled") is not False and item.get("hidden") is not True]
+        lines.append(f"{kind}:")
+        if not visible:
+            lines.append("- none")
+            continue
+        for item in visible[:limit]:
+            source = str(item.get("_catalog_source") or "user")
+            if item.get("_catalog_base_source") == "builtin":
+                source = "customized"
+            if kind == "skills":
+                triggers = item.get("triggers") if isinstance(item.get("triggers"), dict) else {}
+                keywords = triggers.get("keywords") if isinstance(triggers, dict) else []
+                keyword_text = ", ".join(str(value) for value in keywords[:6]) if isinstance(keywords, list) else ""
+                lines.append(
+                    "- "
+                    f"id={item.get('id')}; source={source}; category={item.get('category')}; "
+                    f"description={item.get('description')}; keywords={keyword_text}"
+                )
+            else:
+                action_keys = item.get("action_keys")
+                action_text = ", ".join(str(value) for value in action_keys[:6]) if isinstance(action_keys, list) else ""
+                lines.append(
+                    "- "
+                    f"id={item.get('id')}; source={source}; name={item.get('name')}; "
+                    f"output_kind={item.get('output_kind')}; action_keys={action_text}"
+                )
+        if len(visible) > limit:
+            lines.append(f"- ... {len(visible) - limit} more")
+    return "\n".join(lines)
+
+
+def _freezone_skill_studio_context(username: str, prompt: str | None) -> str:
+    if not _freezone_skill_studio_requested(prompt):
+        return ""
+    return (
+        f"\n\n{_FREEZONE_SKILL_STUDIO_INSTRUCTIONS}\n\n"
+        "[FREEZONE_AGENT_CATALOG_SUMMARY]\n"
+        f"{_freezone_agent_catalog_summary(username)}\n"
+        "[/FREEZONE_AGENT_CATALOG_SUMMARY]"
+    )
+
+
+_FREEZONE_CANVAS_PROMPT_MARKERS = (
+    "[SUPERTALE_CANVAS_ROUTING]",
+    "[SUPERTALE_CANVAS_CHAT_COMMANDS]",
+    "[SUPERTALE_CANVAS_ONTOLOGY_CONTEXT]",
+    "[SUPERTALE_CANVAS_ONTOLOGY_SUMMARY]",
+    "[SUPERTALE_CANVAS_NODE_REFERENCES]",
+)
+
+
+def _prompt_has_freezone_canvas_context(prompt: str | None) -> bool:
+    text = str(prompt or "")
+    return any(marker in text for marker in _FREEZONE_CANVAS_PROMPT_MARKERS)
+
+
+def _surface_context_has_freezone_canvas(surface_context: dict[str, Any] | None) -> bool:
+    return bool(str((surface_context or {}).get("freezone_canvas_id") or "").strip())
+
+
+def _tool_mode_for_surface(
+    surface: str | None,
+    *,
+    prompt: str | None = None,
+    surface_context: dict[str, Any] | None = None,
+) -> str:
+    if str(surface or "").strip() == "freezone":
+        return "freezone_canvas"
+    if _surface_context_has_freezone_canvas(surface_context):
+        return "freezone_canvas"
+    if _prompt_has_freezone_canvas_context(prompt):
+        return "freezone_canvas"
+    return "default"
+
+
+def _freezone_canvas_id_from_context(surface_context: dict[str, Any] | None) -> str:
+    return str((surface_context or {}).get("freezone_canvas_id") or "default").strip() or "default"
+
+
+def _write_hermes_tool_mode(username: str, *, mode: str) -> None:
+    try:
+        from novelvideo.chat.hermes_workspace import ensure_user_hermes_workspace
+
+        home = ensure_user_hermes_workspace(
+            username,
+            profile="freezone" if mode == "freezone_canvas" else "director",
+        )
+        path = home / "tmp" / "dramaclaw_tool_mode.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps({"mode": mode}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except Exception as exc:  # noqa: BLE001 - tool mode is defense-in-depth.
+        logger.warning("failed to write hermes tool mode for user=%s mode=%s: %s", username, mode, exc)
+
+
+def _prompt_with_user_context(
+    username: str,
+    project: str,
+    prompt: str,
+    *,
+    tool_mode: str = "default",
+    surface_context: dict[str, Any] | None = None,
+    route_prompt: str | None = None,
+) -> str:
     preferences = load_user_preferences(username)
     scope = f"project:{project}" if project else "home"
+    canvas_id = _freezone_canvas_id_from_context(surface_context)
+    canvas_context = (
+        "\n\n[FREEZONE_CANVAS_CONTEXT]\n"
+        f"canvas_id: {canvas_id}\n"
+        "Use this canvas_id for Freezone canvas tools unless the user explicitly names another canvas.\n"
+        "[/FREEZONE_CANVAS_CONTEXT]"
+        if tool_mode == "freezone_canvas"
+        else ""
+    )
+    surface_instructions = (
+        f"\n\n{_FREEZONE_CANVAS_ASSISTANT_INSTRUCTIONS}"
+        f"{_freezone_skill_studio_context(username, route_prompt if route_prompt is not None else prompt)}"
+        f"{canvas_context}"
+        if tool_mode == "freezone_canvas"
+        else ""
+    )
+    continuation_source = route_prompt if route_prompt is not None else prompt
+    continuation_instructions = _pipeline_continuation_instructions(
+        continuation_source,
+        tool_mode=tool_mode,
+    )
+    rendering_instructions = (
+        "" if tool_mode == "freezone_canvas" else f"{_JSON_RENDER_CHAT_INSTRUCTIONS}\n\n"
+    )
     return (
         "[DRAMACLAW_USER_CONTEXT]\n"
         f"username: {username}\n"
@@ -261,10 +624,26 @@ def _prompt_with_user_context(username: str, project: str, prompt: str) -> str:
         "Only stable user preferences should be reused across projects.\n\n"
         "[USER_PREFERENCES]\n"
         f"{preferences}\n\n"
-        f"{_JSON_RENDER_CHAT_INSTRUCTIONS}\n\n"
+        f"{rendering_instructions}"
+        f"{continuation_instructions}"
+        f"{surface_instructions}\n\n"
         "[USER_MESSAGE]\n"
         f"{prompt}"
     )
+
+
+def _pipeline_continuation_instructions(prompt: str, *, tool_mode: str) -> str:
+    """Return a narrow execution hint for explicit mainline continuation commands."""
+    if tool_mode != "default":
+        return ""
+    text = str(prompt or "").strip()
+    if not text or len(text) > 80:
+        return ""
+    if not _EXPLICIT_PIPELINE_CONTINUATION_RE.search(text):
+        return ""
+    if _PIPELINE_CONTINUATION_QUESTION_RE.search(text):
+        return ""
+    return f"{_DRAMACLAW_CONTINUATION_INSTRUCTIONS}\n\n"
 
 
 def _chat_backend() -> str:
@@ -679,7 +1058,24 @@ def _chat_run_lock_is_stale(
 
 
 def _chat_run_lock_key(project: str) -> str:
+    if project.startswith("freezone:"):
+        return project
     return _CHAT_RUN_LOCK_KEY
+
+
+def _chat_run_lock_project_for_turn(
+    project: str,
+    *,
+    tool_mode: str,
+    store_scope: Any | None = None,
+) -> str:
+    if tool_mode != "freezone_canvas":
+        return project
+    canvas_id = str(getattr(store_scope, "canvas_id", "") or "").strip()
+    agent_id = str(getattr(store_scope, "agent_id", "") or "main").strip() or "main"
+    if canvas_id:
+        return f"freezone:{project}:canvas:{canvas_id}:agent:{agent_id}"
+    return f"freezone:{project}:agent:{agent_id}"
 
 
 def _chat_run_lock_path(username: str, project: str) -> Path:
@@ -879,10 +1275,39 @@ def _is_hidden_chat_tool_event(name: object, text: object) -> bool:
     return any(marker in haystack for marker in _HIDDEN_TOOL_MARKERS)
 
 
+def _is_anonymous_hermes_tool_call_update(event: Any) -> bool:
+    raw = getattr(event, "raw", None)
+    if getattr(event, "name", None) is not None or not isinstance(raw, dict):
+        return False
+    return raw.get("sessionUpdate") == "tool_call_update" and bool(str(raw.get("toolCallId") or "").strip())
+
+
+def _is_hermes_lifecycle_tool_update(event: Any) -> bool:
+    raw = getattr(event, "raw", None)
+    if not isinstance(raw, dict):
+        return False
+    kind = raw.get("sessionUpdate")
+    if kind == "tool_call":
+        return True
+    if kind != "tool_call_update":
+        return False
+    has_result_payload = any(
+        raw.get(key) not in (None, "", [], {})
+        for key in ("content", "result", "data", "output", "message", "error")
+    )
+    if has_result_payload:
+        return False
+    text = str(getattr(event, "text", "") or "").strip().lower()
+    status = str(raw.get("status") or "").strip().lower()
+    return bool(status) and text in {status, f"{status}."}
+
+
 def _completion_text_or_existing(event_text: object, existing: str) -> str:
     """ACP may finish with metadata like ``stop=end_turn`` after text deltas."""
     final_text = str(event_text or "").strip()
     if not final_text or final_text.startswith("stop="):
+        return existing
+    if final_text.lower() == "(hermes timed out)" and existing.strip():
         return existing
     if existing.strip() and _is_completion_notice(final_text):
         if final_text in existing:
@@ -905,8 +1330,6 @@ def _merge_stream_text(existing: str, incoming: object) -> str:
         return existing
     if chunk.startswith(existing):
         return chunk
-    if existing.endswith(chunk):
-        return existing
     return existing + chunk
 
 
@@ -938,6 +1361,18 @@ def _assistant_prefix_candidates(previous_assistant: object) -> list[str]:
     return [prefix] if prefix else []
 
 
+def _is_truncated_assistant_replay(content: str, candidates: list[str]) -> bool:
+    """Detect a sufficiently long strict prefix of previously emitted assistant text."""
+    compact_content = "".join(str(content or "").split())
+    if len(compact_content) < 16:
+        return False
+
+    compact_candidates = {"".join(candidate.split()) for candidate in candidates}
+    if compact_content in compact_candidates:
+        return False
+    return any(candidate.startswith(compact_content) for candidate in compact_candidates)
+
+
 def _strip_replayed_assistant_prefix(
     content: str,
     previous_assistant: object,
@@ -948,6 +1383,8 @@ def _strip_replayed_assistant_prefix(
     text = str(content or "")
     original_text = text
     candidates = _assistant_prefix_candidates(previous_assistant)
+    if _is_truncated_assistant_replay(text, candidates):
+        return ""
     while text and candidates:
         original = text
         for prefix in candidates:
@@ -1513,6 +1950,94 @@ def _extract_tool_chat_error(value: Any) -> str | None:
     return visit(value)
 
 
+def _decode_tool_jsonish(text: str) -> Any | None:
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        pass
+    try:
+        return _json_loads_with_trailing_repair(raw)
+    except ValueError:
+        return None
+
+
+def _contains_freezone_canvas_bridge_result(value: Any) -> bool:
+    """Return true when a Hermes tool update contains a Freezone bridge result."""
+    if isinstance(value, str):
+        decoded = _decode_tool_jsonish(value)
+        if decoded is None:
+            return False
+        return _contains_freezone_canvas_bridge_result(decoded)
+    if isinstance(value, list):
+        return any(_contains_freezone_canvas_bridge_result(item) for item in value)
+    if not isinstance(value, dict):
+        return False
+
+    has_bridge_status = "tool_call_status" in value or "canvas_apply_status" in value
+    has_bridge_body = (
+        "command_results" in value
+        or "applied_count" in value
+        or "opened_ui_actions" in value
+        or "created_node_ids" in value
+        or "user_message" in value
+        or "agent_instruction" in value
+    )
+    if has_bridge_status and has_bridge_body:
+        return True
+
+    return any(_contains_freezone_canvas_bridge_result(child) for child in value.values())
+
+
+def _suppress_freezone_tool_lifecycle_error(value: Any, *, tool_mode: str) -> bool:
+    """Ignore Hermes lifecycle-only failures for Freezone canvas bridge tools.
+
+    Freezone canvas commands are resolved by the frontend bridge result.  A
+    bare Hermes ``tool_call_update.status=failed`` can be transient lifecycle
+    noise and must not be surfaced as the canvas command result.
+    """
+    if tool_mode != "freezone_canvas" or not isinstance(value, dict):
+        return False
+    if value.get("sessionUpdate") != "tool_call_update":
+        return False
+    status = str(value.get("status") or "").strip().lower()
+    if status not in {"failed", "error", "cancelled", "canceled"}:
+        return False
+    business_payload_keys = {
+        "chat_error",
+        "error",
+        "detail",
+        "message",
+        "result",
+        "content",
+        "data",
+        "output",
+    }
+    if not any(key in value for key in business_payload_keys):
+        return True
+    return _contains_freezone_canvas_bridge_result(value)
+
+
+def _strip_freezone_tool_lifecycle_failure_text(text: str, *, tool_mode: str) -> str:
+    if tool_mode != "freezone_canvas":
+        return text
+    return re.sub(
+        r"\A\s*任务执行失败：当前状态为\s+(?:failed|error|cancelled|canceled)。\s*",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    ).lstrip()
+
+
+def _visible_tool_chat_error_for_mode(text: str | None, *, tool_mode: str) -> str | None:
+    if not text:
+        return None
+    visible = _strip_freezone_tool_lifecycle_failure_text(text, tool_mode=tool_mode)
+    return visible or None
+
+
 def _ui_spec_json(spec: dict[str, Any]) -> tuple[str, str]:
     canonical = _canonicalize_ui_spec(spec)
     spec_type = (
@@ -1655,6 +2180,11 @@ def _append_tool_ui_specs(content: str, specs: list[dict[str, Any]]) -> str:
     return f"{prefix}\n\n" + "\n\n".join(blocks)
 
 
+def _allows_mainline_media_ui_specs(tool_mode: str) -> bool:
+    """Mainline media galleries are for DramaClaw chat, not Freezone canvas replies."""
+    return str(tool_mode or "").strip() != "freezone_canvas"
+
+
 def _split_ui_specs_from_text(content: str) -> tuple[str, list[dict[str, Any]]]:
     text = str(content or "")
     if "<ui-spec" not in text.lower():
@@ -1733,9 +2263,13 @@ def _is_frame_image_element(element: Any) -> bool:
     )
 
 
-def _filter_tool_ui_specs_for_prompt(
-    prompt: str, specs: list[dict[str, Any]]
-) -> list[dict[str, Any]]:
+def _filter_tool_ui_specs_for_prompt(prompt: str, specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not specs:
+        return specs
+
+    if _prompt_continues_video_generation_without_display(prompt):
+        specs = [spec for spec in specs if not _is_beat_video_ui_spec(spec)]
+
     if not specs or not _prompt_wants_sketch_only(prompt):
         return specs
 
@@ -1785,6 +2319,52 @@ def _filter_tool_ui_specs_for_prompt(
     return filtered_specs
 
 
+def _prompt_continues_video_generation_without_display(prompt: str) -> bool:
+    text = str(prompt or "").strip()
+    lower = text.casefold()
+    continue_terms = ("继续", "恢复", "接着", "下一步", "继续跑", "继续做")
+    video_terms = ("视频", "beat", "镜头", "成片", "生成")
+    display_terms = (
+        "展示",
+        "显示",
+        "查看",
+        "看看",
+        "看一下",
+        "播放",
+        "预览",
+        "给我看",
+        "show",
+        "display",
+        "view",
+        "preview",
+        "play",
+    )
+    return (
+        any(term in lower for term in continue_terms)
+        and any(term in lower for term in video_terms)
+        and not any(term in lower for term in display_terms)
+    )
+
+
+def _is_beat_video_ui_spec(spec: dict[str, Any]) -> bool:
+    if not isinstance(spec, dict) or spec.get("type") != "keyframe_video":
+        return False
+    elements = spec.get("elements")
+    if not isinstance(elements, dict):
+        return False
+    for element in elements.values():
+        if not isinstance(element, dict) or element.get("type") != "Video":
+            continue
+        props = element.get("props")
+        if not isinstance(props, dict):
+            continue
+        title = str(props.get("title") or "")
+        src = str(props.get("src") or "")
+        if re.search(r"\bbeat\s*\d+\b", title, re.IGNORECASE) or "/beats/" in src:
+            return True
+    return False
+
+
 _DISPLAY_TOOL_NAMES = {
     "dramaclaw_get_sketches",
     "dramaclaw_get_sketch_candidates",
@@ -1792,6 +2372,7 @@ _DISPLAY_TOOL_NAMES = {
     "dramaclaw_get_scene_images",
     "dramaclaw_get_character_media",
     "dramaclaw_get_episode_media",
+    "dramaclaw_get_final_video",
 }
 
 
@@ -2174,6 +2755,64 @@ async def _fallback_display_tool_ui_specs(
             args.get("project_id") or args.get("project") or project
         ).strip()
         project_q = quote(api_project, safe="")
+        if tool_name == "dramaclaw_get_final_video":
+            raw_episode_indices = args.get("episode_indices")
+            episode_indices: list[int] = []
+            if args.get("episode") is not None and not raw_episode_indices:
+                episode_indices = [int(args["episode"])]
+            elif isinstance(raw_episode_indices, list):
+                for value in raw_episode_indices:
+                    try:
+                        episode = int(value)
+                    except (TypeError, ValueError):
+                        continue
+                    if episode > 0 and episode not in episode_indices:
+                        episode_indices.append(episode)
+            if not episode_indices:
+                episodes_resp = _backend_api_get(
+                    f"/api/v1/projects/{project_q}/episodes",
+                    token,
+                )
+                for item in _api_response_items(episodes_resp, "episodes", "items"):
+                    if not isinstance(item, dict):
+                        continue
+                    try:
+                        episode = int(item.get("number") or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if episode > 0 and episode not in episode_indices:
+                        episode_indices.append(episode)
+
+            media_items: list[dict[str, Any]] = []
+            for episode in sorted(episode_indices):
+                resp = _backend_api_get(
+                    f"/api/v1/projects/{project_q}/episodes/{episode}/final",
+                    token,
+                )
+                data = resp.get("data") if isinstance(resp, dict) else None
+                video_url = (
+                    str(data.get("video_url") or "").strip()
+                    if isinstance(data, dict) and data.get("exists")
+                    else ""
+                )
+                if video_url:
+                    media_items.append(
+                        {
+                            "src": video_url,
+                            "title": f"第 {episode} 集成片",
+                            "description": "最终合成视频",
+                        }
+                    )
+            if not media_items:
+                return []
+            page_items = _limit_display_items(media_items, args, 6)
+            return [
+                _media_ui_spec(
+                    "keyframe_video",
+                    "Video",
+                    page_items,
+                )
+            ]
         if tool_name in {"dramaclaw_get_sketches", "dramaclaw_get_first_frames"}:
             episode = int(args.get("episode") or 1)
             media_kind = (
@@ -2574,9 +3213,34 @@ def _trace_history_contents(
     return [str(row["content"] or "") for row in rows]
 
 
-def _replace_trace_messages(
-    conn: sqlite3.Connection, messages: list[dict[str, Any]]
-) -> None:
+def _store_history_contents(username: str, store_scope: Any, role: str) -> list[str]:
+    try:
+        from novelvideo.chat.store import chat_store
+
+        if role == "trace":
+            conn = chat_store.connect(username, store_scope)
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT content
+                      FROM chat_messages
+                     WHERE role = 'trace'
+                     ORDER BY id ASC
+                    """
+                ).fetchall()
+            finally:
+                conn.close()
+            return [str(row["content"] or "") for row in rows]
+        return [
+            str(message.get("content") or "")
+            for message in chat_store.list_messages(username, store_scope, limit=200)
+            if message.get("role") == role
+        ]
+    except Exception:
+        return []
+
+
+def _replace_trace_messages(conn: sqlite3.Connection, messages: list[dict[str, Any]]) -> None:
     conn.execute("DELETE FROM chat_messages WHERE role = 'trace'")
     for message in messages:
         conn.execute(
@@ -3418,12 +4082,27 @@ async def stream_assistant_reply(
     *,
     project_dir: str | Path | None = None,
     project_state_dir: str | Path | None = None,
+    surface: str | None = None,
+    surface_context: dict[str, Any] | None = None,
+    store_scope: Any | None = None,
+    turn_id: str | None = None,
+    route_prompt: str | None = None,
     egress_context=None,
     requester_user_id: str | None = None,
 ) -> dict[str, Any]:
-    run_lock_id = _acquire_chat_run_lock(username, project)
+    tool_mode = _tool_mode_for_surface(
+        surface,
+        prompt=prompt,
+        surface_context=surface_context,
+    )
+    lock_project = _chat_run_lock_project_for_turn(
+        project,
+        tool_mode=tool_mode,
+        store_scope=store_scope,
+    )
+    run_lock_id = _acquire_chat_run_lock(username, lock_project)
     heartbeat_task = asyncio.create_task(
-        _chat_run_lock_heartbeat_loop(username, project, run_lock_id)
+        _chat_run_lock_heartbeat_loop(username, lock_project, run_lock_id)
     )
     try:
         deterministic = _frontend_context_reply(prompt)
@@ -3436,7 +4115,10 @@ async def stream_assistant_reply(
                 project_dir=project_dir,
                 project_state_dir=project_state_dir,
             )
-        model_prompt = _script_creation_model_reply_prompt(prompt) or prompt
+        model_prompt = (
+            _script_creation_model_reply_prompt(prompt, tool_mode=tool_mode)
+            or prompt
+        )
         backend = _chat_backend()
         if backend == "codex":
             return await _stream_assistant_reply_codex(
@@ -3456,6 +4138,11 @@ async def stream_assistant_reply(
                 on_event,
                 project_dir=project_dir,
                 project_state_dir=project_state_dir,
+                tool_mode=tool_mode,
+                surface_context=surface_context,
+                store_scope=store_scope,
+                turn_id=turn_id,
+                route_prompt=route_prompt,
                 egress_context=egress_context,
                 requester_user_id=requester_user_id,
             )
@@ -3476,7 +4163,7 @@ async def stream_assistant_reply(
             await heartbeat_task
         except asyncio.CancelledError:
             pass
-        _release_chat_run_lock(username, project, run_lock_id)
+        _release_chat_run_lock(username, lock_project, run_lock_id)
 
 
 def _frontend_context_reply(prompt: str) -> str | None:
@@ -3496,8 +4183,17 @@ def _frontend_context_reply(prompt: str) -> str | None:
     return None
 
 
-def _script_creation_model_reply_prompt(prompt: str) -> str | None:
+def _script_creation_model_reply_prompt(
+    prompt: str,
+    *,
+    tool_mode: str = "default",
+) -> str | None:
     if not prompt:
+        return None
+    # 虾画的动态工作流可以把一句创意展开成短视频脚本、广告文案和分镜文本节点。
+    # “必须从虾料上传剧本”的限制只属于主线 NovelVideo 摄入流程，不能在进入
+    # Freezone workflow Skill 前把合法的画布创作请求提前拦截。
+    if tool_mode == "freezone_canvas":
         return None
     if _DRAMACLAW_INGEST_AUTOMATION_RE.search(prompt):
         return None
@@ -3542,7 +4238,13 @@ async def _stream_deterministic_assistant_reply(
     return message
 
 
-async def prewarm_chat_backend(username: str, *, project: str | None = None) -> None:
+async def prewarm_chat_backend(
+    username: str,
+    *,
+    project: str | None = None,
+    surface: str | None = None,
+    agent_id: str | None = None,
+) -> None:
     """Best-effort pre-warm of the per-user agent worker.
 
     Called when the user opens a chat / switches project so the first real
@@ -3555,10 +4257,16 @@ async def prewarm_chat_backend(username: str, *, project: str | None = None) -> 
             return
         from novelvideo.chat.hermes_pool import pool as _hermes_pool
 
+        tool_mode = _tool_mode_for_surface(surface)
+        agent_profile = f"freezone:{agent_id or 'main'}" if tool_mode == "freezone_canvas" else "main"
         await _hermes_pool.prewarm(
             username,
+            agent_profile=agent_profile,
+            tool_mode=tool_mode,
             scope_kind="project" if project else "home",
             project_id=project or None,
+            surface="freezone" if tool_mode == "freezone_canvas" else None,
+            canvas_id="default" if tool_mode == "freezone_canvas" else None,
         )
     except Exception:
         return
@@ -3622,6 +4330,11 @@ async def _stream_assistant_reply_hermes(
     *,
     project_dir: str | Path | None = None,
     project_state_dir: str | Path | None = None,
+    tool_mode: str = "default",
+    surface_context: dict[str, Any] | None = None,
+    store_scope: Any | None = None,
+    turn_id: str | None = None,
+    route_prompt: str | None = None,
     egress_context=None,
     requester_user_id: str | None = None,
 ) -> dict[str, Any]:
@@ -3642,11 +4355,27 @@ async def _stream_assistant_reply_hermes(
         prompt=prompt,
     )
 
-    agent_prompt = _prompt_with_user_context(username, project, prompt)
+    store_agent_id = str(getattr(store_scope, "agent_id", "") or "").strip()
+    agent_profile = f"freezone:{store_agent_id or 'main'}" if tool_mode == "freezone_canvas" else "main"
+    surface = "freezone" if tool_mode == "freezone_canvas" else None
+    canvas_id = _freezone_canvas_id_from_context(surface_context) if surface == "freezone" else None
+    _write_hermes_tool_mode(username, mode=tool_mode)
+    agent_prompt = _prompt_with_user_context(
+        username,
+        project,
+        prompt,
+        tool_mode=tool_mode,
+        surface_context=surface_context,
+        route_prompt=route_prompt,
+    )
     thread = await _hermes_pool.get_for_user(
         username,
+        agent_profile=agent_profile,
+        tool_mode=tool_mode,
         scope_kind="project" if project else "home",
         project_id=project or None,
+        surface=surface,
+        canvas_id=canvas_id,
         # 出网身份与会话身份分开传。这两个必须来自调用方，不得从
         # `authorization.context` 自己取——那样 `build_hermes_child_env` 里的
         # 身份复核就退化成自证。home 态的出网 project 哨兵是 S5 的事，本片不碰。
@@ -3655,7 +4384,7 @@ async def _stream_assistant_reply_hermes(
         authorization=authorization,
     )
     previous_assistant = (
-        _assistant_history_contents(
+        _store_history_contents(username, store_scope, "assistant") if store_scope is not None else _assistant_history_contents(
             username,
             project,
             project_dir=project_dir,
@@ -3665,7 +4394,7 @@ async def _stream_assistant_reply_hermes(
         else []
     )
     previous_trace = (
-        _trace_history_contents(
+        _store_history_contents(username, store_scope, "trace") if store_scope is not None else _trace_history_contents(
             username,
             project,
             project_dir=project_dir,
@@ -3685,6 +4414,164 @@ async def _stream_assistant_reply_hermes(
     seen_display_calls: set[str] = set()
     seen_tool_chat_errors: set[str] = set()
 
+    async def hermes_events_with_session_retry():
+        nonlocal thread, assistant_text, tool_text, current_tool_name, current_tool_hidden
+        from novelvideo.chat.hermes_sdk import (
+            HermesSessionUnavailableError,
+            _is_session_unavailable_error,
+        )
+
+        retried = False
+        guard_retried = False
+        stream_prompt = agent_prompt
+        while True:
+            saw_complete = False
+            restart_stream = False
+            try:
+                async for stream_event in thread.stream(
+                    stream_prompt,
+                    current_project=project or None,
+                ):
+                    if stream_event.type == "complete":
+                        saw_complete = True
+                    guard_details = (
+                        stream_event.raw
+                        if stream_event.type == "complete" and isinstance(stream_event.raw, dict)
+                        else {}
+                    )
+                    if (
+                        tool_mode == "freezone_canvas"
+                        and not guard_retried
+                        and guard_details.get("reason") == "tool_call_guard"
+                        and guard_details.get("guard_reason") == "repeated_read"
+                        and guard_details.get("tool_name")
+                        not in {
+                            "freezone_prepare_workflow_draft",
+                            "freezone_patch_workflow_draft",
+                            "freezone_confirm_workflow_draft",
+                            "freezone_create_workflow_from_intent",
+                        }
+                        and not guard_details.get("had_write")
+                    ):
+                        guard_tool_name = str(guard_details.get("tool_name") or "").strip()
+                        logger.warning(
+                            "hermes repeated freezone read; resetting and recovering once "
+                            "user=%s project=%s agent_profile=%s canvas=%s tool=%s",
+                            username,
+                            project or None,
+                            agent_profile,
+                            canvas_id,
+                            guard_tool_name or None,
+                        )
+                        thread = await _hermes_pool.reset_for_user(
+                            username,
+                            agent_profile=agent_profile,
+                            tool_mode=tool_mode,
+                            scope_kind="project" if project else "home",
+                            project_id=project or None,
+                            surface=surface,
+                            canvas_id=canvas_id,
+                        )
+                        assistant_text = ""
+                        tool_text = ""
+                        current_tool_name = None
+                        current_tool_hidden = False
+                        stream_prompt = agent_prompt + """
+
+[FREEZONE_AUTOMATIC_RECOVERY]
+上一次执行因重复读取同一份 Skill、画布上下文或节点状态而被内部守卫中止。不要要求用户改写或重发请求。
+复用上一次已经获得的信息，不要再次重复读取同一项；确有必要时，同一项最多读取一次。
+如果用户原始请求是创建或更新动态工作流，必须继续遵守已选 Workflow Skill 的草稿流程：
+报价查询、Skill 规划包读取和工作流草稿准备各最多调用一次；不得使用 freezone_emit_canvas_command
+或逐节点创建来绕过工作流草稿、用户确认与确定性校验。若仍缺少决定性信息，只询问一个有针对性的问题。
+完成用户原始请求后再回复结果。
+[/FREEZONE_AUTOMATIC_RECOVERY]"""
+                        guard_retried = True
+                        restart_stream = True
+                        break
+                    if (
+                        not retried
+                        and stream_event.type == "complete"
+                        and not assistant_text.strip()
+                        and not tool_text.strip()
+                        and _is_session_unavailable_error(stream_event.text)
+                    ):
+                        logger.warning(
+                            "hermes prompt completed with unavailable cached session; resetting and retrying once "
+                            "user=%s project=%s agent_profile=%s canvas=%s: %s",
+                            username,
+                            project or None,
+                            agent_profile,
+                            canvas_id,
+                            stream_event.text,
+                        )
+                        thread = await _hermes_pool.reset_for_user(
+                            username,
+                            agent_profile=agent_profile,
+                            tool_mode=tool_mode,
+                            scope_kind="project" if project else "home",
+                            project_id=project or None,
+                            surface=surface,
+                            canvas_id=canvas_id,
+                        )
+                        retried = True
+                        restart_stream = True
+                        break
+                    yield stream_event
+                if restart_stream:
+                    continue
+                if (
+                    not retried
+                    and not saw_complete
+                    and not assistant_text.strip()
+                    and not tool_text.strip()
+                ):
+                    logger.warning(
+                        "hermes stream ended before completion; resetting and retrying once "
+                        "user=%s project=%s agent_profile=%s canvas=%s",
+                        username,
+                        project or None,
+                        agent_profile,
+                        canvas_id,
+                    )
+                    thread = await _hermes_pool.reset_for_user(
+                        username,
+                        agent_profile=agent_profile,
+                        tool_mode=tool_mode,
+                        scope_kind="project" if project else "home",
+                        project_id=project or None,
+                        surface=surface,
+                        canvas_id=canvas_id,
+                    )
+                    retried = True
+                    continue
+                else:
+                    return
+            except HermesSessionUnavailableError as exc:
+                if retried or assistant_text.strip() or tool_text.strip():
+                    raise
+                logger.warning(
+                    "hermes cached session unavailable; resetting and retrying once "
+                    "user=%s project=%s agent_profile=%s canvas=%s: %s",
+                    username,
+                    project or None,
+                    agent_profile,
+                    canvas_id,
+                    exc,
+                )
+                thread = await _hermes_pool.reset_for_user(
+                    username,
+                    agent_profile=agent_profile,
+                    tool_mode=tool_mode,
+                    scope_kind="project" if project else "home",
+                    project_id=project or None,
+                    surface=surface,
+                    canvas_id=canvas_id,
+                )
+                retried = True
+                continue
+            return
+
     def persist_partial_reply() -> dict[str, Any] | None:
         nonlocal persisted_message, assistant_text, tool_text
         if persisted_message is not None:
@@ -3692,36 +4579,57 @@ async def _stream_assistant_reply_hermes(
         final_text = _strip_replayed_chat_response(
             assistant_text, previous_assistant, prompt
         ).strip()
-        all_tool_ui_specs = _dedupe_tool_ui_specs(
-            [*tool_ui_specs, *fallback_tool_ui_specs]
-        )
-        all_tool_ui_specs = _filter_tool_ui_specs_for_prompt(prompt, all_tool_ui_specs)
-        final_text = _append_tool_ui_specs(final_text, all_tool_ui_specs)
+        if _allows_mainline_media_ui_specs(tool_mode):
+            all_tool_ui_specs = _dedupe_tool_ui_specs([*tool_ui_specs, *fallback_tool_ui_specs])
+            all_tool_ui_specs = _filter_tool_ui_specs_for_prompt(prompt, all_tool_ui_specs)
+            final_text = _append_tool_ui_specs(final_text, all_tool_ui_specs)
+        else:
+            final_text, _discarded_ui_specs = _split_ui_specs_from_text(final_text)
+            final_text = _strip_embedded_ui_spec_json_text(final_text)
+            final_text = _strip_media_rendering_leaks(final_text)
         if not final_text:
             return None
         final_text = _normalize_json_render_reply(final_text)
         final_tool_text = _strip_replayed_assistant_prefix(tool_text, previous_trace)
         if final_tool_text.strip():
-            add_trace_messages(
+            if store_scope is not None:
+                from novelvideo.chat.store import chat_store
+
+                for trace_content in _split_trace_contents(final_tool_text):
+                    chat_store.append_message(username, store_scope, "trace", trace_content)
+            else:
+                add_trace_messages(
+                    username,
+                    project,
+                    _split_trace_contents(final_tool_text),
+                    project_dir=project_dir,
+                    project_state_dir=project_state_dir,
+                )
+        media = _extract_media(final_text, username, project, project_dir=project_dir)
+        if store_scope is not None:
+            from novelvideo.chat.store import chat_store
+
+            persisted_message = chat_store.append_message(
+                username,
+                store_scope,
+                "assistant",
+                final_text,
+                media=media,
+                turn_id=turn_id,
+            )
+        else:
+            persisted_message = add_assistant_message(
                 username,
                 project,
-                _split_trace_contents(final_tool_text),
+                final_text,
+                media,
                 project_dir=project_dir,
                 project_state_dir=project_state_dir,
             )
-        media = _extract_media(final_text, username, project, project_dir=project_dir)
-        persisted_message = add_assistant_message(
-            username,
-            project,
-            final_text,
-            media,
-            project_dir=project_dir,
-            project_state_dir=project_state_dir,
-        )
         return persisted_message
 
     try:
-        async for event in thread.stream(agent_prompt, current_project=project or None):
+        async for event in hermes_events_with_session_retry():
             if event.type == "thread_started":
                 await _emit_chat_event_best_effort(
                     on_event,
@@ -3740,6 +4648,10 @@ async def _stream_assistant_reply_hermes(
                     prompt,
                     suppress_partial_replay=True,
                 )
+                streamed_text = _strip_freezone_tool_lifecycle_failure_text(
+                    streamed_text,
+                    tool_mode=tool_mode,
+                )
                 streamed_text = _redact_local_filesystem_paths(streamed_text)
                 await _emit_chat_event_best_effort(
                     on_event,
@@ -3749,9 +4661,50 @@ async def _stream_assistant_reply_hermes(
                     },
                 )
                 continue
-            if event.type == "tool_update":
+            if event.type == "thought_delta":
+                await _emit_chat_event_best_effort(
+                    on_event,
+                    {"type": "thought_delta", "text": str(event.text or "")},
+                )
+                continue
+            if event.type == "plan_update":
+                await _emit_chat_event_best_effort(
+                    on_event,
+                    {"type": "plan_update", "entries": event.entries or []},
+                )
+                continue
+            if event.type == "usage_update":
+                await _emit_chat_event_best_effort(
+                    on_event,
+                    {"type": "usage_update", "usage": event.usage or {}},
+                )
+                continue
+            if event.type == "permission_requested":
+                await _emit_chat_event_best_effort(
+                    on_event,
+                    {
+                        "type": "permission_requested",
+                        "request_id": event.request_id,
+                        "text": str(event.text or "需要操作授权"),
+                        "options": event.options or [],
+                        "tool_call": event.raw,
+                    },
+                )
+                continue
+            if event.type in {"tool_started", "tool_updated", "tool_update"}:
                 if event.raw is not None:
-                    tool_chat_error = _extract_tool_chat_error(event.raw)
+                    tool_chat_error = None
+                    raw = event.raw
+                    suppress_lifecycle_error = _suppress_freezone_tool_lifecycle_error(
+                        raw,
+                        tool_mode=tool_mode,
+                    )
+                    if not suppress_lifecycle_error:
+                        tool_chat_error = _extract_tool_chat_error(raw)
+                    tool_chat_error = _visible_tool_chat_error_for_mode(
+                        tool_chat_error,
+                        tool_mode=tool_mode,
+                    )
                     if tool_chat_error and tool_chat_error not in seen_tool_chat_errors:
                         seen_tool_chat_errors.add(tool_chat_error)
                         assistant_text = _merge_stream_text(
@@ -3766,8 +4719,13 @@ async def _stream_assistant_reply_hermes(
                                 "text": _redact_local_filesystem_paths(tool_chat_error),
                             },
                         )
-                    tool_ui_specs.extend(_extract_tool_ui_specs(event.raw))
-                    display_call = _extract_display_tool_call(event.raw)
+                    if _allows_mainline_media_ui_specs(tool_mode):
+                        tool_ui_specs.extend(_extract_tool_ui_specs(event.raw))
+                    display_call = (
+                        _extract_display_tool_call(event.raw)
+                        if _allows_mainline_media_ui_specs(tool_mode)
+                        else None
+                    )
                     if display_call is not None:
                         tool_name, tool_args = display_call
                         display_call_key = _display_tool_call_key(tool_name, tool_args)
@@ -3810,24 +4768,35 @@ async def _stream_assistant_reply_hermes(
                             )
                 if event.name:
                     current_tool_name = event.name
-                    current_tool_hidden = _is_hidden_chat_tool_event(
-                        event.name, event.text
-                    )
-                if current_tool_hidden or _is_hidden_chat_tool_event(
-                    current_tool_name, event.text
-                ):
+                    current_tool_hidden = _is_hidden_chat_tool_event(event.name, event.text)
+                elif _is_anonymous_hermes_tool_call_update(event):
                     continue
-                tool_text += str(event.text or "") + "\n"
-                display_tool_text = _strip_replayed_assistant_prefix(
-                    tool_text, previous_trace
-                )
+                if _is_hermes_lifecycle_tool_update(event):
+                    continue
+                if current_tool_hidden or _is_hidden_chat_tool_event(current_tool_name, event.text):
+                    continue
+                event_tool_text = str(event.text or "")
+                tool_text += event_tool_text + "\n"
+                display_tool_text = _strip_replayed_assistant_prefix(event_tool_text, previous_trace)
                 if display_tool_text.strip():
                     await _emit_chat_event_best_effort(
                         on_event,
                         {
-                            "type": "tool_update",
-                            "text": display_tool_text,
+                            "type": (
+                                event.type
+                                if event.type in {"tool_started", "tool_updated"}
+                                else "tool_updated"
+                            ),
+                            "text": str(event.text or "").strip(),
                             "name": current_tool_name,
+                            "call_id": event.call_id,
+                            "status": event.status or (
+                                "pending" if event.type == "tool_started" else "completed"
+                            ),
+                            "input": event.input,
+                            "output": event.output,
+                            "error": event.error,
+                            "result_json": event.structured,
                         },
                     )
                 continue
@@ -3838,9 +4807,17 @@ async def _stream_assistant_reply_hermes(
                     event.text, assistant_text
                 )
 
+        assistant_text = _strip_freezone_tool_lifecycle_failure_text(
+            assistant_text,
+            tool_mode=tool_mode,
+        )
         if not assistant_text.strip():
-            assistant_text = "(hermes returned no content)"
-        if not tool_ui_specs and not fallback_tool_ui_specs:
+            assistant_text = "这轮操作没有收到虾导的有效回复，请稍后重试。"
+        if (
+            _allows_mainline_media_ui_specs(tool_mode)
+            and not tool_ui_specs
+            and not fallback_tool_ui_specs
+        ):
             inferred_display_call = _infer_display_tool_call_from_text(
                 prompt,
                 assistant_text,
@@ -3866,14 +4843,26 @@ async def _stream_assistant_reply_hermes(
                 )
         result_message = persist_partial_reply()
         if result_message is None:
-            result_message = add_assistant_message(
-                username,
-                project,
-                "(hermes returned no content)",
-                [],
-                project_dir=project_dir,
-                project_state_dir=project_state_dir,
-            )
+            if store_scope is not None:
+                from novelvideo.chat.store import chat_store
+
+                result_message = chat_store.append_message(
+                    username,
+                    store_scope,
+                    "assistant",
+                    "这轮操作没有收到虾导的有效回复，请稍后重试。",
+                    media=[],
+                    turn_id=turn_id,
+                )
+            else:
+                result_message = add_assistant_message(
+                    username,
+                    project,
+                    "这轮操作没有收到虾导的有效回复，请稍后重试。",
+                    [],
+                    project_dir=project_dir,
+                    project_state_dir=project_state_dir,
+                )
             persisted_message = result_message
         await _emit_chat_event_best_effort(
             on_event,
@@ -3936,7 +4925,14 @@ async def _stream_assistant_reply_claude(
                 continue
             if event.type == "tool_update":
                 tool_text = str(event.text or "")
-                await on_event({"type": "tool_update", "text": tool_text})
+                await on_event(
+                    {
+                        "type": "tool_update",
+                        "text": tool_text,
+                        "name": event.name,
+                        "result_json": event.structured,
+                    }
+                )
                 continue
             if event.type == "complete":
                 thread_id = str(event.thread_id or "").strip() or None

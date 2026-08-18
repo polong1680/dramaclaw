@@ -26,7 +26,6 @@ from novelvideo.generators.tts_generator import (
 )
 from novelvideo.ports.model_credentials import ModelCredentialError
 
-
 async def _reserve_tts_model_call(model: str, *, source: str) -> str:
     return await get_usage_meter().reserve_current_model_call_credit(
         model=model,

@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 from datetime import datetime, timedelta, timezone
@@ -8,6 +9,7 @@ import pytest
 
 from novelvideo.api.routes import chat as chat_routes
 from novelvideo.chat import backend_sdk
+from novelvideo.chat import hermes_sdk
 from novelvideo.chat import service as chat_service
 from novelvideo.chat.store import ChatScope, chat_store
 
@@ -30,6 +32,134 @@ def test_chat_visible_text_redacts_local_filesystem_paths():
     assert redacted.count("[本地路径]") == 2
 
 
+def test_mainline_script_creation_still_requires_uploaded_script():
+    prompt = "请创建一个30秒悬疑短剧工作流，生成完整脚本和分镜方案"
+
+    routed = chat_service._script_creation_model_reply_prompt(
+        prompt,
+        tool_mode="default",
+    )
+
+    assert routed is not None
+    assert "虾料" in routed
+
+
+def test_freezone_workflow_can_expand_an_idea_into_script_nodes():
+    prompt = "请创建一个30秒悬疑短剧工作流，生成完整脚本和分镜方案"
+
+    routed = chat_service._script_creation_model_reply_prompt(
+        prompt,
+        tool_mode="freezone_canvas",
+    )
+
+    assert routed is None
+
+
+@pytest.mark.anyio
+async def test_hermes_session_load_null_result_falls_back_to_new_session(
+    tmp_path, monkeypatch
+):
+    thread = hermes_sdk.HermesSdkThread(
+        cli_path=tmp_path / "hermes",
+        cwd=tmp_path,
+        env={},
+        model=None,
+        username="local",
+        session_id="stale-session",
+    )
+    sent_methods: list[str] = []
+
+    async def fake_send(method: str, params: dict) -> int:  # noqa: ARG001
+        sent_methods.append(method)
+        return len(sent_methods)
+
+    responses = iter(
+        [
+            ({"id": 1, "result": None}, []),
+            ({"id": 2, "result": {"sessionId": "fresh-session"}}, []),
+        ]
+    )
+
+    async def fake_read_until_id(target_id: int, timeout: float):  # noqa: ARG001
+        return next(responses)
+
+    monkeypatch.setattr(thread, "_send", fake_send)
+    monkeypatch.setattr(thread, "_read_until_id", fake_read_until_id)
+
+    await thread._ensure_session()
+
+    assert sent_methods == ["session/load", "session/new"]
+    assert thread.id == "fresh-session"
+
+
+@pytest.mark.anyio
+async def test_hermes_session_load_result_keeps_resumed_session(tmp_path, monkeypatch):
+    thread = hermes_sdk.HermesSdkThread(
+        cli_path=tmp_path / "hermes",
+        cwd=tmp_path,
+        env={},
+        model=None,
+        username="local",
+        session_id="existing-session",
+    )
+    sent_methods: list[str] = []
+
+    async def fake_send(method: str, params: dict) -> int:  # noqa: ARG001
+        sent_methods.append(method)
+        return len(sent_methods)
+
+    async def fake_read_until_id(target_id: int, timeout: float):  # noqa: ARG001
+        return {"id": target_id, "result": {"models": {}}}, []
+
+    monkeypatch.setattr(thread, "_send", fake_send)
+    monkeypatch.setattr(thread, "_read_until_id", fake_read_until_id)
+
+    await thread._ensure_session()
+
+    assert sent_methods == ["session/load"]
+
+
+@pytest.mark.anyio
+async def test_hermes_thread_serializes_concurrent_prompt_streams(tmp_path, monkeypatch):
+    thread = hermes_sdk.HermesSdkThread(
+        cli_path=tmp_path / "hermes",
+        cwd=tmp_path,
+        env={},
+        model=None,
+        username="local",
+        session_id="existing-session",
+    )
+    entered: list[str] = []
+    first_entered = asyncio.Event()
+    release_first = asyncio.Event()
+
+    async def fake_stream_turn(prompt: str, *, current_project=None):  # noqa: ARG001
+        entered.append(prompt)
+        if prompt == "first":
+            first_entered.set()
+            await release_first.wait()
+        yield backend_sdk.ChatBackendEvent(type="complete", text=prompt)
+
+    async def collect(prompt: str):
+        return [event async for event in thread.stream(prompt)]
+
+    monkeypatch.setattr(thread, "_stream_turn", fake_stream_turn)
+    first_task = asyncio.create_task(collect("first"))
+    await first_entered.wait()
+    second_task = asyncio.create_task(collect("second"))
+    await asyncio.sleep(0)
+
+    assert entered == ["first"]
+
+    release_first.set()
+    first_events, second_events = await asyncio.gather(first_task, second_task)
+
+    assert entered == ["first", "second"]
+    assert first_events[-1].text == "first"
+    assert second_events[-1].text == "second"
+    assert thread.id == "existing-session"
+
+
 def test_completion_notice_appends_without_replacing_existing_reply():
     existing = "我已经检查完前置条件，下一步会启动第 1 个任务。"
     notice = "当前任务已开始处理。请稍后让我查看当前任务进度，或在任务完成后再继续下一步。"
@@ -38,6 +168,213 @@ def test_completion_notice_appends_without_replacing_existing_reply():
 
     assert merged.startswith(existing)
     assert notice in merged
+
+
+def test_canvas_context_tool_result_infers_missing_status():
+    payload = chat_routes.CanvasContextToolResultIn.model_validate(
+        {
+            "bridge_key": "bridge-a",
+            "tool_call_status": "completed",
+            "ok": True,
+            "responses": [],
+            "errors": [],
+        }
+    )
+
+    assert payload.canvas_context_status is None
+
+
+def test_hermes_tool_call_update_keeps_tool_call_id_attribution(tmp_path):
+    thread = hermes_sdk.HermesSdkThread(
+        cli_path=tmp_path / "hermes",
+        cwd=tmp_path,
+        env={},
+        model=None,
+        username="local",
+        session_id="session-1",
+    )
+    tool_names: dict[str, str] = {}
+
+    started = thread._translate_notification(
+        {
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-list",
+                    "title": "freezone_get_workflow_skill",
+                }
+            },
+        },
+        "turn-1",
+        tool_name_by_call_id=tool_names,
+    )
+    unrelated_failed = thread._translate_notification(
+        {
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-skill-view",
+                    "status": "failed",
+                    "content": [
+                        {
+                            "type": "content",
+                            "content": {
+                                "type": "text",
+                                "text": "Skill view failed: Skill 'freezone:freezone' not found.",
+                            },
+                        }
+                    ],
+                }
+            },
+        },
+        "turn-1",
+        tool_name_by_call_id=tool_names,
+    )
+    completed = thread._translate_notification(
+        {
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-list",
+                    "status": "completed",
+                }
+            },
+        },
+        "turn-1",
+        tool_name_by_call_id=tool_names,
+    )
+
+    assert started is not None
+    assert started.name == "freezone_get_workflow_skill"
+    assert unrelated_failed is not None
+    assert unrelated_failed.name is None
+    assert completed is not None
+    assert completed.name == "freezone_get_workflow_skill"
+
+
+def test_hermes_tool_call_update_preserves_content_as_output(tmp_path):
+    thread = hermes_sdk.HermesSdkThread(
+        cli_path=tmp_path / "hermes",
+        cwd=tmp_path,
+        env={},
+        model=None,
+        username="local",
+        session_id="session-1",
+    )
+    tool_names = {"tc-list": "freezone_get_workflow_skill"}
+
+    result = thread._translate_notification(
+        {
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-list",
+                    "status": "completed",
+                    "content": [
+                        {
+                            "type": "content",
+                            "content": {
+                                "type": "text",
+                                "text": '{"skills":[{"id":"pixar-ip-brand-ad"}]}',
+                            },
+                        }
+                    ],
+                }
+            },
+        },
+        "turn-1",
+        tool_name_by_call_id=tool_names,
+    )
+
+    assert result is not None
+    assert result.type == "tool_updated"
+    assert result.name == "freezone_get_workflow_skill"
+    assert result.status == "completed"
+    assert result.output == [
+        {
+            "type": "content",
+            "content": {
+                "type": "text",
+                "text": '{"skills":[{"id":"pixar-ip-brand-ad"}]}',
+            },
+        }
+    ]
+
+
+def test_hermes_tool_call_update_attaches_recent_freezone_structured_result(tmp_path):
+    result_dir = tmp_path / "freezone-tool-results"
+    result_dir.mkdir()
+    payload = {
+        "tool_name": "freezone_get_workflow_skill",
+        "created_at": datetime.now(tz=timezone.utc).timestamp(),
+        "result": {"ok": True, "skills": [{"id": "pixar-ip-brand-ad"}]},
+    }
+    (result_dir / "freezone_get_workflow_skill-1-2.json").write_text(
+        json.dumps(payload, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    thread = hermes_sdk.HermesSdkThread(
+        cli_path=tmp_path / "hermes",
+        cwd=tmp_path,
+        env={"DRAMACLAW_FREEZONE_TOOL_RESULT_DIR": str(result_dir)},
+        model=None,
+        username="local",
+        session_id="session-1",
+    )
+    tool_names = {"tc-list": "freezone_get_workflow_skill"}
+
+    result = thread._translate_notification(
+        {
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-list",
+                    "status": "completed",
+                    "content": {"text": "freezone_get_workflow_skill result\n- **count:** 1"},
+                }
+            },
+        },
+        "turn-1",
+        tool_name_by_call_id=tool_names,
+    )
+
+    assert result is not None
+    assert result.type == "tool_updated"
+    assert result.name == "freezone_get_workflow_skill"
+    assert result.status == "completed"
+    assert result.output == {"text": "freezone_get_workflow_skill result\n- **count:** 1"}
+    assert result.structured == {"ok": True, "skills": [{"id": "pixar-ip-brand-ad"}]}
+
+
+def test_anonymous_hermes_tool_call_update_is_not_user_visible():
+    event = SimpleNamespace(
+        name=None,
+        raw={
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-skill-view",
+            "status": "failed",
+        },
+    )
+
+    assert chat_service._is_anonymous_hermes_tool_call_update(event)
+
+
+def test_hermes_lifecycle_tool_updates_are_not_user_visible():
+    events = [
+        SimpleNamespace(name="freezone_get_workflow_skill", text="", raw={"sessionUpdate": "tool_call"}),
+        SimpleNamespace(
+            name="freezone_get_workflow_skill",
+            text="completed",
+            raw={"sessionUpdate": "tool_call_update", "status": "completed"},
+        ),
+    ]
+
+    assert all(chat_service._is_hermes_lifecycle_tool_update(event) for event in events)
 
 
 def test_infer_display_tool_call_recovers_sketch_display_promise():
@@ -313,6 +650,44 @@ async def test_fallback_display_prefers_api_project_id(monkeypatch):
     assert specs[0]["elements"][first_child]["props"]["src"] == "/static/projects/api-project/sketch.png?v=1"
 
 
+@pytest.mark.anyio
+async def test_fallback_display_groups_all_final_videos_into_one_spec(monkeypatch):
+    seen_paths = []
+
+    def fake_backend_api_get(path, token):
+        seen_paths.append(path)
+        if path.endswith("/episodes"):
+            return {"ok": True, "data": [{"number": 1}, {"number": 2}, {"number": 3}]}
+        episode = int(path.split("/")[-2])
+        return {
+            "ok": True,
+            "data": {
+                "exists": True,
+                "video_url": f"/static/projects/api-project/ep{episode:03d}.mp4",
+            },
+        }
+
+    monkeypatch.setattr(chat_service, "_backend_api_get", fake_backend_api_get)
+
+    specs = await chat_service._fallback_display_tool_ui_specs(
+        "local",
+        "chat-scope",
+        "dramaclaw_get_final_video",
+        {"project_id": "api-project"},
+        token="token",
+    )
+
+    assert len(specs) == 1
+    root = specs[0]["root"]
+    assert len(specs[0]["elements"][root]["children"]) == 3
+    assert seen_paths == [
+        "/api/v1/projects/api-project/episodes",
+        "/api/v1/projects/api-project/episodes/1/final",
+        "/api/v1/projects/api-project/episodes/2/final",
+        "/api/v1/projects/api-project/episodes/3/final",
+    ]
+
+
 def test_claude_and_codex_sessions_are_scope_scoped(monkeypatch, tmp_path):
     monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setenv("NOVELVIDEO_OUTPUT_DIR", str(tmp_path / "output"))
@@ -423,6 +798,59 @@ def test_chat_run_lock_is_user_scoped(monkeypatch, tmp_path):
 
     next_lock_id = chat_service._acquire_chat_run_lock("admin", "project-b")
     chat_service._release_chat_run_lock("admin", "project-b", next_lock_id)
+
+
+def test_freezone_chat_run_lock_is_agent_scoped(monkeypatch, tmp_path):
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+
+    first_scope = ChatScope(
+        kind="project",
+        id="project-a",
+        surface="freezone",
+        canvas_id="canvas-a",
+        agent_id="agent-1",
+    )
+    second_scope = ChatScope(
+        kind="project",
+        id="project-a",
+        surface="freezone",
+        canvas_id="canvas-a",
+        agent_id="agent-2",
+    )
+    first_lock_project = chat_service._chat_run_lock_project_for_turn(
+        "project-a",
+        tool_mode="freezone_canvas",
+        store_scope=first_scope,
+    )
+    second_lock_project = chat_service._chat_run_lock_project_for_turn(
+        "project-a",
+        tool_mode="freezone_canvas",
+        store_scope=second_scope,
+    )
+
+    first_lock_id = chat_service._acquire_chat_run_lock("admin", first_lock_project)
+    try:
+        second_lock_id = chat_service._acquire_chat_run_lock("admin", second_lock_project)
+        chat_service._release_chat_run_lock("admin", second_lock_project, second_lock_id)
+    finally:
+        chat_service._release_chat_run_lock("admin", first_lock_project, first_lock_id)
+
+
+def test_director_chat_run_lock_remains_project_scoped(monkeypatch, tmp_path):
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+
+    lock_project = chat_service._chat_run_lock_project_for_turn(
+        "project-a",
+        tool_mode="default",
+        store_scope=ChatScope(
+            kind="project",
+            id="project-a",
+            surface="director",
+            agent_id="agent-2",
+        ),
+    )
+
+    assert lock_project == "project-a"
 
 
 def test_chat_run_lock_uses_named_agent_locks_dir(monkeypatch, tmp_path):
@@ -682,6 +1110,337 @@ def test_prompt_injects_json_render_contract(monkeypatch, tmp_path):
     assert prompt.rstrip().endswith("查看肖像图片，用 json-render 显示")
 
 
+def test_prompt_injects_one_step_execution_hint_for_explicit_continuation(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+
+    prompt = chat_service._prompt_with_user_context(
+        "admin",
+        "project-a",
+        "下一步",
+        route_prompt="下一步",
+    )
+
+    assert "[DRAMACLAW_CONTINUATION]" in prompt
+    assert "start exactly one matching write" in prompt
+    assert "dramaclaw_render_first_frames" in prompt
+    assert "Do not reread identical status" in prompt
+    assert prompt.rstrip().endswith("下一步")
+
+
+def test_prompt_does_not_treat_continuation_question_as_write_authorization(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+
+    prompt = chat_service._prompt_with_user_context(
+        "admin",
+        "project-a",
+        "为什么点击下一步不能继续？",
+        route_prompt="为什么点击下一步不能继续？",
+    )
+
+    assert "[DRAMACLAW_CONTINUATION]" not in prompt
+
+
+def test_prompt_does_not_inject_mainline_continuation_into_freezone(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+
+    prompt = chat_service._prompt_with_user_context(
+        "admin",
+        "project-a",
+        "下一步",
+        tool_mode="freezone_canvas",
+        route_prompt="下一步",
+    )
+
+    assert "[DRAMACLAW_CONTINUATION]" not in prompt
+
+
+def test_freezone_prompt_allows_creative_ideation_canvas_framework_without_mainline_generation(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+
+    prompt = chat_service._prompt_with_user_context(
+        "admin",
+        "project-a",
+        "我想做个公益短片没思路",
+        tool_mode="freezone_canvas",
+        surface_context={"freezone_canvas_id": "canvas-a"},
+    )
+
+    assert "creative ideas into working canvas material" in prompt
+    assert "command catalog" in prompt
+    assert "node create schema" in prompt
+    assert "link type catalog" in prompt
+    assert "call a Freezone write tool" in prompt
+    assert "first assistant output MUST be that write tool call" in prompt
+    assert "prose first" in prompt
+    assert "matching single-operation write tool" in prompt
+    assert "successful same-turn frontend write result" in prompt
+    assert "Validate" in prompt
+    assert "command batch for multiple changes" in prompt
+    assert "canvas video/audio/composition nodes" in prompt
+    assert "videoComposeNode is terminal" in prompt
+    assert "never connect planning text or prompts to it" in prompt
+    assert "Do not start, mutate, or use" in prompt
+    assert "DramaClaw mainline production tools" in prompt
+    assert "[RENDERING_CONTRACT]" not in prompt
+    assert "dramaclaw_get_episode_media" not in prompt
+    assert "do not generate/plan scripts" not in prompt
+
+
+def test_freezone_prompt_omits_skill_studio_contract_for_normal_canvas_requests(monkeypatch, tmp_path):
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+
+    prompt = chat_service._prompt_with_user_context(
+        "admin",
+        "project-a",
+        "加一个视频节点",
+        tool_mode="freezone_canvas",
+        surface_context={"freezone_canvas_id": "canvas-a"},
+    )
+
+    assert "[FREEZONE_SKILL_STUDIO]" not in prompt
+    assert "freezone_present_agent_catalog_draft" not in prompt
+
+
+def test_freezone_prompt_routes_skill_studio_by_user_text_not_canvas_context(monkeypatch, tmp_path):
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+
+    prompt = chat_service._prompt_with_user_context(
+        "admin",
+        "project-a",
+        (
+            "查看下当前节点详情然后返回ok\n\n"
+            "[SUPERTALE_CANVAS_NODE_REFERENCES]\n"
+            "node_type: skillNode\n"
+            "available_actions: add_next_node, run_skill\n"
+            "[/SUPERTALE_CANVAS_NODE_REFERENCES]"
+        ),
+        tool_mode="freezone_canvas",
+        surface_context={"freezone_canvas_id": "canvas-a"},
+        route_prompt="查看下当前节点详情然后返回ok",
+    )
+
+    assert "[FREEZONE_SKILL_STUDIO]" not in prompt
+    assert "freezone_present_agent_catalog_draft" not in prompt
+    assert "node_type: skillNode" in prompt
+    assert "available_actions: add_next_node, run_skill" in prompt
+
+
+def test_freezone_prompt_includes_clarification_card_rule_for_interactive_questions(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+
+    prompt = chat_service._prompt_with_user_context(
+        "admin",
+        "project-a",
+        "你给我提几个问题测试一下我对重庆了解多少",
+        tool_mode="freezone_canvas",
+        surface_context={"freezone_canvas_id": "canvas-a"},
+    )
+
+    assert "Clarification:" in prompt
+    assert "freezone_request_user_clarification" in prompt
+    assert "not tool fields, node types, link_type, schema, or model parameters" in prompt
+    assert "[FREEZONE_SKILL_STUDIO]" not in prompt
+    assert "freezone_present_agent_catalog_draft" not in prompt
+
+
+def test_freezone_prompt_includes_skill_studio_contract_only_for_catalog_intent(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+
+    prompt = chat_service._prompt_with_user_context(
+        "admin",
+        "project-a",
+        "帮我创建一个电商详情页 Skill",
+        tool_mode="freezone_canvas",
+        surface_context={"freezone_canvas_id": "canvas-a"},
+    )
+
+    assert "[FREEZONE_SKILL_STUDIO]" in prompt
+    assert "freezone_request_user_clarification" in prompt
+    assert "freezone_begin_agent_catalog_draft" in prompt
+    assert "freezone_patch_agent_catalog_draft" in prompt
+    assert "freezone_put_agent_catalog_recipe" in prompt
+    assert "freezone_finish_agent_catalog_draft" in prompt
+    assert "For local edits, prefer freezone_patch_agent_catalog_draft" in prompt
+    assert "Do not regenerate unchanged Recipes" in prompt
+    assert "The top-level parameter is patch, not operation, operations, or patches" in prompt
+    assert 'patch=[{"op":"remove","path":""}]' in prompt
+    assert "expected_recipe_count" in prompt
+    assert "Use 0 when every Recipe is reused" in prompt
+    assert "Do not pass the full Skill/Recipe catalog in one tool call" in prompt
+    assert "skill_studio_session_id" in prompt
+    assert "Do not claim the Skill or Recipe is saved" in prompt
+    assert "Do not ask whether to\n  save the current draft" in prompt
+    assert "save_now/save_current/confirm_save" in prompt
+    assert "prompt/instruction generator" in prompt
+    assert "不要直接生成最终内容" in prompt
+    assert "送入对应节点" in prompt
+    assert "planning.planning_notes must start with an executable path summary" in prompt
+    assert "planning.conduct_rules must include hard execution rules" in prompt
+    assert "Do not include workflow_templates" in prompt
+    assert "complete dynamic freezone_workflow_plan.v1" in prompt
+    assert "dynamic dependency rules" in prompt
+    assert "Recipe system_prompt must never be the final downstream prompt itself" in prompt
+    assert "重要：你的输出是一条提示词/指令" in prompt
+    assert "终端生成型" not in prompt
+    assert "不要把所有 Recipe 都写成 prompt compiler" not in prompt
+    assert "must not emit Freezone canvas commands" in prompt
+    assert "All user-visible Skill Studio text must follow the user's current language" in prompt
+    assert "Do not mix languages casually" in prompt
+
+
+def test_freezone_prompt_separates_new_skill_from_current_canvas_context(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+
+    prompt = chat_service._prompt_with_user_context(
+        "admin",
+        "project-a",
+        "我想做一个制作公益短片的 skill",
+        tool_mode="freezone_canvas",
+        surface_context={"freezone_canvas_id": "canvas-a"},
+    )
+
+    assert "[FREEZONE_SKILL_STUDIO]" in prompt
+    assert "new_from_user_brief" in prompt
+    assert "current canvas is ambient context, not source evidence" in prompt
+    assert "Do not ask whether to preserve current project details" in prompt
+    assert "topic/domain, audience/context, artifact scope, style/tone, and workflow granularity" in prompt
+    assert "distill_from_canvas" in prompt
+
+
+def test_freezone_prompt_requires_summary_confirmation_for_canvas_workflow_skill(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+
+    prompt = chat_service._prompt_with_user_context(
+        "admin",
+        "project-a",
+        "把当前流程保存成 Skill",
+        tool_mode="freezone_canvas",
+        surface_context={"freezone_canvas_id": "canvas-a"},
+    )
+
+    assert "[FREEZONE_SKILL_STUDIO]" in prompt
+    assert "distill_from_canvas" in prompt
+    assert "current canvas, current flow, selected nodes, this project, this workflow, or existing workflow" in prompt
+    assert "call freezone_get_canvas_ontology before asking any question" in prompt
+    assert "Do not use canvas summary as the evidence source for Skill Studio questions" in prompt
+    assert "fetch only a few key node details with freezone_get_node_detail" in prompt
+    assert "ask 2-4 high-quality confirmation questions first" in prompt
+    assert "infer the reusable workflow and current production style" in prompt
+    assert "Each question should usually provide 3-5 user-facing options" in prompt
+    assert "decision matrix" in prompt
+    assert "Do not merge these layers into one question" in prompt
+    assert "Do not over-infer visual style from node names" in prompt
+    assert "Never present a vague phrase such as \"光影风格广告\"" in prompt
+    assert "The first question for canvas distillation should usually be about what workflow method to preserve" in prompt
+    assert "Each confirmation question must ask one decision only" in prompt
+    assert "what style or quality rules must stay" in prompt
+    assert "Before showing a clarification card, briefly state the canvas evidence in plain user language" in prompt
+    assert "Translate internal analysis labels into user-facing question titles" in prompt
+    assert "下次主要复用什么？" in prompt
+    assert "下次可以替换哪些内容？" in prompt
+    assert "哪些效果必须保持？" in prompt
+    assert "每次开始前要确认什么？" in prompt
+    assert "Option text should describe the effect of choosing it, not the implementation" in prompt
+    assert "Do not always ask the same two questions" in prompt
+    assert "do not expose internal terms such as Recipe, Recipes, 配方" in prompt
+    assert "freezone_request_user_clarification" in prompt
+
+
+def test_freezone_prompt_requires_canvas_workflow_distillation_rules(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+
+    prompt = chat_service._prompt_with_user_context(
+        "admin",
+        "project-a",
+        "帮我把当前画布总结成一个 Skill",
+        tool_mode="freezone_canvas",
+        surface_context={"freezone_canvas_id": "canvas-a"},
+    )
+
+    assert "skill-studio-authoring-guide.md" in prompt
+    assert "canvas_workflow_analysis" in prompt
+    assert "based on freezone_get_canvas_ontology evidence or key node detail evidence" in prompt
+    assert "Do not call freezone_request_user_clarification for canvas distillation until you have canvas evidence" in prompt
+    assert "production_method" in prompt
+    assert "visual_language" in prompt
+    assert "case_variables" in prompt
+    assert "reusable_protocol" in prompt
+    assert "hard_constraints" in prompt
+    assert "start_options" in prompt
+    assert "applicability_scope" in prompt
+    assert "Only mention a concrete visual style when it is actually supported" in prompt
+    assert "not on the user's short request or canvas summary" in prompt
+    assert "Do not read every node detail one by one" in prompt
+    assert "Do not treat tool schemas as authoring guidance" in prompt
+    assert "capability modeling" in prompt
+    assert "schema fields are final serialization constraints" in prompt
+    assert "Do not ask for Skill name, category, or fixed topology" in prompt
+    assert "concrete case vs reusable Skill" in prompt
+    assert "user-facing reuse mode" in prompt
+    assert "Use product language such as" in prompt
+    assert "Do not include workflow_templates" in prompt
+    assert "Every Skill must include allowed_recipe_ids" in prompt
+    assert "videoCompose may appear only as a terminal node" in prompt
+    assert "Do not create a Recipe for videoCompose" in prompt
+    assert "Do not present videoCompose, final media composition, or final synthesis as a user-facing granularity option" in prompt
+    assert "do not count the terminal composition step in the user-facing step count" in prompt
+    assert "textGeneration Recipe for a compose/timeline plan" in prompt
+    assert "Extract hard constraints from repeated prompt text" in prompt
+    assert "perform prompt_evidence_analysis before topology summarization" in prompt
+    assert "domain_contract or creative_contract" in prompt
+    assert "repeated prompt phrases, media facts, source filenames, references, and edges" in prompt
+    assert "not from displayName or node type alone" in prompt
+    assert "Write the domain_contract or creative_contract into existing fields: planning_notes, conduct_rules, evaluation.domain_constraints, and Recipe quality standards" in prompt
+    assert "perform skill_identity_analysis after prompt_evidence_analysis" in prompt
+    assert "case_variables, reusable_protocol_terms, output_format_terms, use_case_terms, and workflow_method_terms" in prompt
+    assert "Skill name, id, description, and triggers.keywords" in prompt
+    assert "remove case_variables but preserve reusable_protocol_terms" in prompt
+    assert "Do not let workflow_method_terms alone dominate the Skill identity" in prompt
+    assert "keywords must cover protocol, output format, use case, and workflow method" in prompt
+    assert "Express it in generic layers first" in prompt
+    assert "global creative language, stage-specific exceptions, and inheritance rules" in prompt
+    assert "For non-visual domains, the same contract may capture metric definitions, legal jurisdiction, teaching level, voice persona, or gameplay rules" in prompt
+    assert "Do not derive Recipes only from node types" in prompt
+
+
+def test_tool_mode_infers_freezone_from_frontend_canvas_injection():
+    prompt = """加个视频节点
+
+[SUPERTALE_CANVAS_ROUTING]
+Current surface is Freezone canvas.
+[/SUPERTALE_CANVAS_ROUTING]"""
+
+    assert chat_service._tool_mode_for_surface(None, prompt=prompt) == "freezone_canvas"
+
+
+def test_tool_mode_infers_freezone_from_canvas_context():
+    assert (
+        chat_service._tool_mode_for_surface(
+            None,
+            surface_context={"freezone_canvas_id": "canvas-a"},
+        )
+        == "freezone_canvas"
+    )
+
+
 def test_project_media_uses_project_id_url_and_explicit_project_dir(tmp_path):
     project_dir = tmp_path / "output" / "admin" / "demo"
     image = project_dir / "frames" / "ep001" / "beat_01.png"
@@ -819,6 +1578,981 @@ def test_home_history_hides_trace_messages(monkeypatch, tmp_path):
 
     assert [message["role"] for message in messages] == ["user", "assistant"]
     assert all("dramaclaw_pipeline_status" not in message["content"] for message in messages)
+
+
+def test_chat_history_keeps_repeated_assistant_replies_across_turns(monkeypatch, tmp_path):
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+    scope = ChatScope(kind="home")
+
+    chat_store.append_message("admin", scope, "user", "你好", turn_id="turn-1")
+    chat_store.append_message("admin", scope, "assistant", "你好！有什么可以帮你？", turn_id="turn-1")
+    chat_store.append_message("admin", scope, "user", "你好", turn_id="turn-2")
+    chat_store.append_message("admin", scope, "assistant", "你好！有什么可以帮你？", turn_id="turn-2")
+
+    messages = chat_store.list_messages("admin", scope)
+
+    assert [message["role"] for message in messages] == ["user", "assistant", "user", "assistant"]
+    assert messages[1]["content"] == "你好！有什么可以帮你？"
+    assert messages[3]["content"] == "你好！有什么可以帮你？"
+
+
+def test_freezone_history_uses_separate_project_chat_db(monkeypatch, tmp_path):
+    state_root = tmp_path / "state"
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(state_root))
+
+    chat_service.add_user_message("admin", "project-a", "mainline")
+    scope = ChatScope(kind="project", id="project-a", surface="freezone", canvas_id="canvas-a")
+    chat_store.append_message("admin", scope, "user", "canvas")
+
+    assert chat_service.list_messages("admin", "project-a")[0]["content"] == "mainline"
+    assert chat_store.list_messages("admin", scope)[0]["content"] == "canvas"
+    assert (state_root / "admin" / "project-a" / "chat.db").exists()
+    assert (
+        state_root
+        / "admin"
+        / "project-a"
+        / "_chat"
+        / "freezone"
+        / "canvas-a"
+        / "agents"
+        / "main"
+        / "chat.db"
+    ).exists()
+
+
+def test_freezone_agent_history_uses_separate_chat_db(monkeypatch, tmp_path):
+    state_root = tmp_path / "state"
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(state_root))
+
+    main_scope = ChatScope(
+        kind="project",
+        id="project-a",
+        surface="freezone",
+        canvas_id="canvas-a",
+        agent_id="main",
+    )
+    second_scope = ChatScope(
+        kind="project",
+        id="project-a",
+        surface="freezone",
+        canvas_id="canvas-a",
+        agent_id="agent-2",
+    )
+
+    chat_store.append_message("admin", main_scope, "user", "main agent")
+    chat_store.append_message("admin", second_scope, "user", "second agent")
+
+    assert chat_store.list_messages("admin", main_scope)[0]["content"] == "main agent"
+    assert chat_store.list_messages("admin", second_scope)[0]["content"] == "second agent"
+    assert (
+        state_root
+        / "admin"
+        / "project-a"
+        / "_chat"
+        / "freezone"
+        / "canvas-a"
+        / "agents"
+        / "agent-2"
+        / "chat.db"
+    ).exists()
+
+
+@pytest.mark.anyio
+async def test_freezone_history_reads_project_name_storage_scope(monkeypatch, tmp_path):
+    state_root = tmp_path / "state"
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(state_root))
+    project_ctx = SimpleNamespace(project_name="readable-project")
+    request_scope = ChatScope(
+        kind="project",
+        id="01PROJECTID",
+        surface="freezone",
+        canvas_id="canvas-a",
+        agent_id="agent-2",
+    )
+    storage_scope = ChatScope(
+        kind="project",
+        id="readable-project",
+        surface="freezone",
+        canvas_id="canvas-a",
+        agent_id="agent-2",
+    )
+
+    chat_store.append_message("admin", storage_scope, "user", "stored under project name")
+
+    messages = await chat_routes._history("admin", request_scope, project_ctx=project_ctx)
+
+    assert [message["content"] for message in messages] == ["stored under project name"]
+    assert not (
+        state_root
+        / "admin"
+        / "01PROJECTID"
+        / "_chat"
+        / "freezone"
+        / "canvas-a"
+        / "agents"
+        / "agent-2"
+        / "chat.db"
+    ).exists()
+
+
+def test_freezone_canvas_agent_summaries_pick_recent_server_agent(monkeypatch, tmp_path):
+    state_root = tmp_path / "state"
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(state_root))
+
+    main_scope = ChatScope(
+        kind="project",
+        id="project-a",
+        surface="freezone",
+        canvas_id="canvas-a",
+        agent_id="main",
+    )
+    second_scope = ChatScope(
+        kind="project",
+        id="project-a",
+        surface="freezone",
+        canvas_id="canvas-a",
+        agent_id="agent-2",
+    )
+    other_canvas_scope = ChatScope(
+        kind="project",
+        id="project-a",
+        surface="freezone",
+        canvas_id="canvas-b",
+        agent_id="agent-3",
+    )
+
+    chat_store.append_message("admin", main_scope, "user", "主会话")
+    chat_store.append_message("admin", other_canvas_scope, "user", "别的画布")
+    chat_store.append_message("admin", second_scope, "user", "最近的服务端会话标题很长需要截断")
+    chat_store.append_message("admin", second_scope, "assistant", "agent-2 reply")
+
+    summaries = chat_store.list_freezone_canvas_agent_summaries(
+        "admin",
+        project_id="project-a",
+        canvas_id="canvas-a",
+    )
+
+    assert [summary["id"] for summary in summaries] == ["agent-2", "main"]
+    assert summaries[0]["name"] == "最近的服务端会话标题很长需要截断"
+    assert summaries[0]["lastActiveAt"] > summaries[1]["lastActiveAt"]
+
+
+def test_freezone_canvas_agent_summaries_default_to_latest_twenty(monkeypatch, tmp_path):
+    state_root = tmp_path / "state"
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(state_root))
+
+    for index in range(25):
+        scope = ChatScope(
+            kind="project",
+            id="project-a",
+            surface="freezone",
+            canvas_id="canvas-a",
+            agent_id=f"agent-{index + 1}",
+        )
+        chat_store.append_message("admin", scope, "user", f"agent {index + 1}")
+
+    summaries = chat_store.list_freezone_canvas_agent_summaries(
+        "admin",
+        project_id="project-a",
+        canvas_id="canvas-a",
+    )
+
+    assert len(summaries) == 20
+    assert summaries[0]["id"] == "agent-25"
+    assert summaries[-1]["id"] == "agent-6"
+
+
+def test_freezone_canvas_agent_summaries_tie_break_same_millisecond(monkeypatch, tmp_path):
+    state_root = tmp_path / "state"
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(state_root))
+
+    for index in range(25):
+        scope = ChatScope(
+            kind="project",
+            id="project-a",
+            surface="freezone",
+            canvas_id="canvas-a",
+            agent_id=f"agent-{index + 1}",
+        )
+        chat_store.append_message("admin", scope, "user", f"agent {index + 1}")
+
+    def same_time_summary(agent_id, _db_path):
+        return {
+            "id": agent_id,
+            "name": agent_id,
+            "createdAt": 1000,
+            "lastActiveAt": 1000,
+        }
+
+    monkeypatch.setattr(chat_store, "_freezone_agent_summary_from_db", same_time_summary)
+
+    summaries = chat_store.list_freezone_canvas_agent_summaries(
+        "admin",
+        project_id="project-a",
+        canvas_id="canvas-a",
+    )
+
+    assert [summary["id"] for summary in summaries] == [f"agent-{index}" for index in range(25, 5, -1)]
+
+
+@pytest.mark.anyio
+async def test_freezone_hermes_assistant_message_keeps_turn_id(monkeypatch, tmp_path):
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("NOVELVIDEO_OUTPUT_DIR", str(tmp_path / "output"))
+
+    scope = ChatScope(
+        kind="project",
+        id="project-a",
+        surface="freezone",
+        canvas_id="canvas-a",
+        agent_id="agent-2",
+    )
+    events = []
+
+    class FakeThread:
+        async def stream(self, _prompt, *, current_project=None):
+            yield backend_sdk.ChatBackendEvent(type="thread_started", thread_id="thread-a", turn_id="turn-a")
+            yield backend_sdk.ChatBackendEvent(type="assistant_delta", text="你好")
+            yield backend_sdk.ChatBackendEvent(type="complete", text="")
+
+    class FakePool:
+        async def get_for_user(self, *_args, **_kwargs):
+            return FakeThread()
+
+    async def on_event(event):
+        events.append(event)
+
+    monkeypatch.setattr(chat_service, "is_hermes_backend_available", lambda: True)
+    monkeypatch.setattr(chat_service, "_write_hermes_tool_mode", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr("novelvideo.chat.hermes_pool.pool", FakePool())
+
+    result = await chat_service.stream_assistant_reply(
+        "admin",
+        "project-a",
+        "你好",
+        on_event,
+        surface="freezone",
+        surface_context={"canvasId": "canvas-a"},
+        store_scope=scope,
+        turn_id="turn-a",
+    )
+
+    assert result["turn_id"] == "turn-a"
+    messages = chat_store.list_messages("admin", scope)
+    assistant = [message for message in messages if message["role"] == "assistant"][0]
+    assert assistant["turn_id"] == "turn-a"
+
+
+@pytest.mark.anyio
+async def test_freezone_hermes_retries_once_when_cached_session_is_unavailable(
+    monkeypatch,
+    tmp_path,
+):
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("NOVELVIDEO_OUTPUT_DIR", str(tmp_path / "output"))
+
+    scope = ChatScope(
+        kind="project",
+        id="project-a",
+        surface="freezone",
+        canvas_id="canvas-a",
+        agent_id="agent-2",
+    )
+    events = []
+
+    class StaleThread:
+        async def stream(self, _prompt, *, current_project=None):
+            raise hermes_sdk.HermesSessionUnavailableError("session stale not found")
+            yield  # pragma: no cover
+
+    class FreshThread:
+        async def stream(self, _prompt, *, current_project=None):
+            yield backend_sdk.ChatBackendEvent(
+                type="thread_started",
+                thread_id="fresh-thread",
+                turn_id="fresh-turn",
+            )
+            yield backend_sdk.ChatBackendEvent(type="assistant_delta", text="恢复好了")
+            yield backend_sdk.ChatBackendEvent(type="complete", text="")
+
+    class FakePool:
+        def __init__(self) -> None:
+            self.get_calls = 0
+            self.reset_calls = 0
+
+        async def get_for_user(self, *_args, **_kwargs):
+            self.get_calls += 1
+            return StaleThread()
+
+        async def reset_for_user(self, *_args, **_kwargs):
+            self.reset_calls += 1
+            return FreshThread()
+
+    fake_pool = FakePool()
+
+    async def on_event(event):
+        events.append(event)
+
+    monkeypatch.setattr(chat_service, "is_hermes_backend_available", lambda: True)
+    monkeypatch.setattr(chat_service, "_write_hermes_tool_mode", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr("novelvideo.chat.hermes_pool.pool", fake_pool)
+
+    result = await chat_service.stream_assistant_reply(
+        "admin",
+        "project-a",
+        "你好",
+        on_event,
+        surface="freezone",
+        surface_context={"canvasId": "canvas-a"},
+        store_scope=scope,
+        turn_id="turn-a",
+    )
+
+    assert fake_pool.get_calls == 1
+    assert fake_pool.reset_calls == 1
+    assert result["content"] == "恢复好了"
+    assert any(event.get("thread_id") == "fresh-thread" for event in events)
+
+
+@pytest.mark.anyio
+async def test_freezone_hermes_retries_once_when_prompt_completion_reports_stale_session(
+    monkeypatch,
+    tmp_path,
+):
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("NOVELVIDEO_OUTPUT_DIR", str(tmp_path / "output"))
+
+    scope = ChatScope(
+        kind="project",
+        id="project-a",
+        surface="freezone",
+        canvas_id="canvas-a",
+        agent_id="agent-2",
+    )
+
+    class StaleThread:
+        async def stream(self, _prompt, *, current_project=None):
+            yield backend_sdk.ChatBackendEvent(
+                type="thread_started",
+                thread_id="stale-thread",
+                turn_id="stale-turn",
+            )
+            yield backend_sdk.ChatBackendEvent(
+                type="complete",
+                text="error: prompt: session stale-thread not found",
+            )
+
+    class FreshThread:
+        async def stream(self, _prompt, *, current_project=None):
+            yield backend_sdk.ChatBackendEvent(
+                type="thread_started",
+                thread_id="fresh-thread",
+                turn_id="fresh-turn",
+            )
+            yield backend_sdk.ChatBackendEvent(type="assistant_delta", text="恢复好了")
+            yield backend_sdk.ChatBackendEvent(type="complete", text="")
+
+    class FakePool:
+        def __init__(self) -> None:
+            self.reset_calls = 0
+
+        async def get_for_user(self, *_args, **_kwargs):
+            return StaleThread()
+
+        async def reset_for_user(self, *_args, **_kwargs):
+            self.reset_calls += 1
+            return FreshThread()
+
+    fake_pool = FakePool()
+
+    monkeypatch.setattr(chat_service, "is_hermes_backend_available", lambda: True)
+    monkeypatch.setattr(chat_service, "_write_hermes_tool_mode", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr("novelvideo.chat.hermes_pool.pool", fake_pool)
+
+    result = await chat_service.stream_assistant_reply(
+        "admin",
+        "project-a",
+        "你好",
+        lambda _event: None,
+        surface="freezone",
+        surface_context={"canvasId": "canvas-a"},
+        store_scope=scope,
+        turn_id="turn-a",
+    )
+
+    assert fake_pool.reset_calls == 1
+    assert result["content"] == "恢复好了"
+
+
+@pytest.mark.anyio
+async def test_freezone_hermes_retries_once_when_stream_ends_before_completion(
+    monkeypatch,
+    tmp_path,
+):
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("NOVELVIDEO_OUTPUT_DIR", str(tmp_path / "output"))
+
+    scope = ChatScope(
+        kind="project",
+        id="project-a",
+        surface="freezone",
+        canvas_id="canvas-a",
+        agent_id="agent-2",
+    )
+
+    class BrokenThread:
+        async def stream(self, _prompt, *, current_project=None):
+            yield backend_sdk.ChatBackendEvent(
+                type="thread_started",
+                thread_id="broken-thread",
+                turn_id="broken-turn",
+            )
+
+    class FreshThread:
+        async def stream(self, _prompt, *, current_project=None):
+            yield backend_sdk.ChatBackendEvent(
+                type="thread_started",
+                thread_id="fresh-thread",
+                turn_id="fresh-turn",
+            )
+            yield backend_sdk.ChatBackendEvent(type="assistant_delta", text="恢复好了")
+            yield backend_sdk.ChatBackendEvent(type="complete", text="")
+
+    class FakePool:
+        def __init__(self) -> None:
+            self.reset_calls = 0
+
+        async def get_for_user(self, *_args, **_kwargs):
+            return BrokenThread()
+
+        async def reset_for_user(self, *_args, **_kwargs):
+            self.reset_calls += 1
+            return FreshThread()
+
+    fake_pool = FakePool()
+
+    monkeypatch.setattr(chat_service, "is_hermes_backend_available", lambda: True)
+    monkeypatch.setattr(chat_service, "_write_hermes_tool_mode", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr("novelvideo.chat.hermes_pool.pool", fake_pool)
+
+    result = await chat_service.stream_assistant_reply(
+        "admin",
+        "project-a",
+        "你好",
+        lambda _event: None,
+        surface="freezone",
+        surface_context={"canvasId": "canvas-a"},
+        store_scope=scope,
+        turn_id="turn-a",
+    )
+
+    assert fake_pool.reset_calls == 1
+    assert result["content"] == "恢复好了"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("guard_tool_name", ["skill", "freezone_get_canvas_context"])
+async def test_freezone_hermes_recovers_once_from_repeated_read(
+    monkeypatch,
+    tmp_path,
+    guard_tool_name,
+):
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("NOVELVIDEO_OUTPUT_DIR", str(tmp_path / "output"))
+
+    scope = ChatScope(
+        kind="project",
+        id="project-a",
+        surface="freezone",
+        canvas_id="canvas-a",
+        agent_id="agent-2",
+    )
+    prompts = []
+    events = []
+
+    class GuardedThread:
+        async def stream(self, prompt, *, current_project=None):
+            prompts.append(prompt)
+            yield backend_sdk.ChatBackendEvent(
+                type="complete",
+                text="本轮操作已停止：虾导重复读取同一项状态。",
+                raw={
+                    "reason": "tool_call_guard",
+                    "guard_reason": "repeated_read",
+                    "tool_name": guard_tool_name,
+                    "had_write": False,
+                },
+            )
+
+    class RecoveredThread:
+        async def stream(self, prompt, *, current_project=None):
+            prompts.append(prompt)
+            yield backend_sdk.ChatBackendEvent(type="assistant_delta", text="工作流草稿已创建")
+            yield backend_sdk.ChatBackendEvent(type="complete", text="")
+
+    class FakePool:
+        def __init__(self) -> None:
+            self.reset_calls = 0
+
+        async def get_for_user(self, *_args, **_kwargs):
+            return GuardedThread()
+
+        async def reset_for_user(self, *_args, **_kwargs):
+            self.reset_calls += 1
+            return RecoveredThread()
+
+    fake_pool = FakePool()
+
+    async def on_event(event):
+        events.append(event)
+
+    monkeypatch.setattr(chat_service, "is_hermes_backend_available", lambda: True)
+    monkeypatch.setattr(chat_service, "_write_hermes_tool_mode", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr("novelvideo.chat.hermes_pool.pool", fake_pool)
+
+    result = await chat_service.stream_assistant_reply(
+        "admin",
+        "project-a",
+        "创建一个图片生成工作流",
+        on_event,
+        surface="freezone",
+        surface_context={"canvasId": "canvas-a"},
+        store_scope=scope,
+        turn_id="turn-a",
+    )
+
+    assert fake_pool.reset_calls == 1
+    assert len(prompts) == 2
+    assert "创建一个图片生成工作流" in prompts[1]
+    assert "FREEZONE_AUTOMATIC_RECOVERY" in prompts[1]
+    assert "Workflow Skill 的草稿流程" in prompts[1]
+    assert "不得使用 freezone_emit_canvas_command" in prompts[1]
+    assert result["content"] == "工作流草稿已创建"
+    assert all("重复读取同一项状态" not in str(event) for event in events)
+
+
+@pytest.mark.anyio
+async def test_freezone_hermes_does_not_replay_failed_workflow_draft_operation(
+    monkeypatch,
+    tmp_path,
+):
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("NOVELVIDEO_OUTPUT_DIR", str(tmp_path / "output"))
+
+    scope = ChatScope(
+        kind="project",
+        id="project-a",
+        surface="freezone",
+        canvas_id="canvas-a",
+        agent_id="agent-2",
+    )
+
+    class GuardedThread:
+        async def stream(self, prompt, *, current_project=None):
+            yield backend_sdk.ChatBackendEvent(
+                type="complete",
+                text="本轮操作已停止：工作流草稿操作重复失败。",
+                raw={
+                    "reason": "tool_call_guard",
+                    "guard_reason": "repeated_read",
+                    "tool_name": "freezone_prepare_workflow_draft",
+                    "had_write": False,
+                },
+            )
+
+    class FakePool:
+        def __init__(self) -> None:
+            self.reset_calls = 0
+
+        async def get_for_user(self, *_args, **_kwargs):
+            return GuardedThread()
+
+        async def reset_for_user(self, *_args, **_kwargs):
+            self.reset_calls += 1
+            return GuardedThread()
+
+    fake_pool = FakePool()
+    monkeypatch.setattr(chat_service, "is_hermes_backend_available", lambda: True)
+    monkeypatch.setattr(chat_service, "_write_hermes_tool_mode", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr("novelvideo.chat.hermes_pool.pool", fake_pool)
+
+    result = await chat_service.stream_assistant_reply(
+        "admin",
+        "project-a",
+        "创建一个图片生成工作流",
+        lambda _event: None,
+        surface="freezone",
+        surface_context={"canvasId": "canvas-a"},
+        store_scope=scope,
+        turn_id="turn-a",
+    )
+
+    assert fake_pool.reset_calls == 0
+    assert "工作流草稿操作重复失败" in result["content"]
+
+
+@pytest.mark.anyio
+async def test_freezone_hermes_drops_mainline_media_ui_specs(monkeypatch, tmp_path):
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("NOVELVIDEO_OUTPUT_DIR", str(tmp_path / "output"))
+    monkeypatch.setenv("DRAMACLAW_CHAT_BACKEND", "hermes")
+
+    scope = ChatScope(
+        kind="project",
+        id="project-a",
+        surface="freezone",
+        canvas_id="canvas-a",
+        agent_id="agent-2",
+    )
+    sketch_spec = {
+        "type": "sketch_gallery",
+        "root": "root",
+        "elements": {
+            "root": {"type": "Stack", "props": {}, "children": ["sketch"]},
+            "sketch": {
+                "type": "Image",
+                "props": {
+                    "src": "/static/projects/project-a/sketches/ep001/beat_01.png",
+                    "alt": "Beat 1 草图",
+                },
+                "children": [],
+            },
+        },
+    }
+
+    class FakeThread:
+        async def stream(self, _prompt, *, current_project=None):
+            yield backend_sdk.ChatBackendEvent(type="thread_started", thread_id="thread-a", turn_id="turn-a")
+            yield backend_sdk.ChatBackendEvent(
+                type="assistant_delta",
+                text=(
+                    "已为你触发了这张图片的生成。\n\n"
+                    f"{chat_service._ui_spec_block(sketch_spec)}"
+                ),
+            )
+            yield backend_sdk.ChatBackendEvent(
+                type="tool_updated",
+                text="completed",
+                raw={
+                    "sessionUpdate": "tool_call",
+                    "name": "dramaclaw_get_sketches",
+                    "arguments": {"episode": 1},
+                },
+            )
+            yield backend_sdk.ChatBackendEvent(type="complete", text="")
+
+    class FakePool:
+        async def get_for_user(self, *_args, **_kwargs):
+            return FakeThread()
+
+    async def unexpected_fallback(*_args, **_kwargs):
+        raise AssertionError("Freezone canvas must not request mainline media fallback")
+
+    async def on_event(_event):
+        return None
+
+    monkeypatch.setattr(chat_service, "is_hermes_backend_available", lambda: True)
+    monkeypatch.setattr(chat_service, "_write_hermes_tool_mode", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(chat_service, "_fallback_display_tool_ui_specs", unexpected_fallback)
+    monkeypatch.setattr("novelvideo.chat.hermes_pool.pool", FakePool())
+
+    result = await chat_service.stream_assistant_reply(
+        "admin",
+        "project-a",
+        "生成下这个",
+        on_event,
+        surface="freezone",
+        surface_context={"canvasId": "canvas-a"},
+        store_scope=scope,
+        turn_id="turn-a",
+    )
+
+    assert result["role"] == "assistant"
+    assert "已为你触发了这张图片的生成" in result["content"]
+    assert "<ui-spec" not in result["content"]
+    assert "sketch_gallery" not in result["content"]
+    assert "Beat 1 草图" not in result["content"]
+    assert result["media"] == []
+
+
+def test_freezone_main_agent_reads_legacy_canvas_chat_db(monkeypatch, tmp_path):
+    state_root = tmp_path / "state"
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(state_root))
+
+    scope = ChatScope(
+        kind="project",
+        id="project-a",
+        surface="freezone",
+        canvas_id="canvas-a",
+        agent_id="main",
+    )
+    legacy_db = state_root / "admin" / "project-a" / "_chat" / "freezone" / "canvas-a" / "chat.db"
+    conn = chat_store.connect("admin", scope, db_path=legacy_db)
+    try:
+        conn.execute(
+            """
+            INSERT INTO chat_messages (role, content, media_json, turn_id, metadata_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            ("user", "legacy canvas", "[]", None, "{}", datetime.now(timezone.utc).isoformat()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    assert chat_store.list_messages("admin", scope)[0]["content"] == "legacy canvas"
+
+    chat_store.append_message("admin", scope, "user", "new main")
+
+    assert chat_store.list_messages("admin", scope)[0]["content"] == "new main"
+    assert (
+        state_root
+        / "admin"
+        / "project-a"
+        / "_chat"
+        / "freezone"
+        / "canvas-a"
+        / "agents"
+        / "main"
+        / "chat.db"
+    ).exists()
+
+
+def test_director_history_path_ignores_agent_id(monkeypatch, tmp_path):
+    state_root = tmp_path / "state"
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(state_root))
+
+    scope = ChatScope.from_payload(
+        {
+            "kind": "project",
+            "id": "project-a",
+            "surface": "director",
+            "agentId": "agent-2",
+        }
+    )
+    chat_store.append_message("admin", scope, "user", "director")
+
+    assert scope == ChatScope(kind="project", id="project-a", surface="director")
+    assert (state_root / "admin" / "project-a" / "chat.db").exists()
+    assert not (state_root / "admin" / "project-a" / "_chat").exists()
+
+
+def test_chat_ui_events_attach_to_user_message_when_turn_has_no_assistant(monkeypatch, tmp_path):
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+    scope = ChatScope(kind="project", id="project-a", surface="freezone", canvas_id="canvas-a")
+
+    chat_store.append_message("admin", scope, "user", "加个视频节点", turn_id="turn-a")
+    chat_store.append_ui_event(
+        "admin",
+        scope,
+        "turn-a",
+        {
+            "type": "canvas_command_approval",
+            "schema_version": "canvas_command_approval.v1",
+            "canvas_id": "canvas-a",
+            "bridge_key": "bridge-a",
+            "envelopes": [],
+        },
+    )
+
+    messages = chat_store.list_messages("admin", scope)
+
+    assert messages[0]["role"] == "user"
+    assert messages[0]["ui_events"][0]["type"] == "canvas_command_approval"
+
+
+def test_chat_message_parts_keep_canvas_feedback_after_stale_snapshot(monkeypatch, tmp_path):
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+    scope = ChatScope(kind="project", id="project-a", surface="freezone", canvas_id="canvas-a")
+
+    chat_store.append_message("admin", scope, "user", "生成下分镜", turn_id="turn-a")
+    chat_store.append_message("admin", scope, "assistant", "", turn_id="turn-a")
+    context_part = {
+        "id": "canvas_context:context:bridge-a:validation",
+        "type": "canvas_context",
+        "event": {
+            "key": "context:bridge-a:validation",
+            "bridgeKey": "bridge-a:validation",
+            "status": "done",
+            "errors": [],
+        },
+    }
+    approval_part = {
+        "id": "canvas_approval:bridge:bridge-a:turn:turn-a",
+        "type": "canvas_approval",
+        "event": {
+            "key": "bridge:bridge-a:turn:turn-a",
+            "bridgeKey": "bridge-a",
+        },
+    }
+    feedback_part = {
+        "id": "canvas_feedback:bridge:bridge-a:turn:turn-a",
+        "type": "canvas_feedback",
+        "event": {
+            "key": "bridge:bridge-a:turn:turn-a",
+            "errors": ["节点动作完成但未产出 imageUrl。"],
+        },
+    }
+
+    chat_store.append_ui_event(
+        "admin",
+        scope,
+        "turn-a",
+        {"type": "assistant.message_parts", "parts": [context_part, approval_part]},
+    )
+    chat_store.append_ui_event(
+        "admin",
+        scope,
+        "turn-a",
+        {"type": "assistant.message_parts", "parts": [context_part, feedback_part]},
+    )
+    chat_store.append_ui_event(
+        "admin",
+        scope,
+        "turn-a",
+        {"type": "assistant.message_parts", "parts": [context_part]},
+    )
+
+    messages = chat_store.list_messages("admin", scope)
+    assistant = next(message for message in messages if message["role"] == "assistant")
+    part_types = [part["type"] for part in assistant["parts"]]
+    feedback = next(part for part in assistant["parts"] if part["type"] == "canvas_feedback")
+
+    assert "canvas_feedback" in part_types
+    assert "canvas_approval" not in part_types
+    assert feedback["event"]["errors"] == ["节点动作完成但未产出 imageUrl。"]
+
+
+def test_chat_message_parts_drop_stale_skill_studio_status_snapshot(monkeypatch, tmp_path):
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+    scope = ChatScope(kind="project", id="project-a", surface="freezone", canvas_id="canvas-a")
+
+    chat_store.append_message("admin", scope, "user", "做一个公益短片 skill", turn_id="turn-a")
+    chat_store.append_message("admin", scope, "assistant", "草稿已生成。", turn_id="turn-a")
+    question_part = {
+        "id": "skill_studio.questions:question-key",
+        "type": "skill_studio",
+        "event": {
+            "type": "skill_studio.questions",
+            "bridge_key": "question-key",
+            "submitted": True,
+            "questions": [],
+        },
+    }
+    status_part = {
+        "id": "skill_studio.status:skill_studio.status",
+        "type": "skill_studio",
+        "event": {
+            "type": "skill_studio.status",
+            "status": "draft_patch_applied",
+            "message": "已更新 Recipe: public-welfare-storyboard-images",
+        },
+    }
+    text_part = {"id": "text-3", "type": "text", "text": "草稿已生成。"}
+
+    chat_store.append_ui_event(
+        "admin",
+        scope,
+        "turn-a",
+        {"type": "assistant.message_parts", "parts": [status_part, question_part]},
+    )
+    chat_store.append_ui_event(
+        "admin",
+        scope,
+        "turn-a",
+        {"type": "assistant.message_parts", "parts": [question_part, text_part]},
+    )
+
+    messages = chat_store.list_messages("admin", scope)
+    assistant = next(message for message in messages if message["role"] == "assistant")
+
+    assert [part["type"] for part in assistant["parts"]] == ["skill_studio", "text"]
+    assert [part.get("event", {}).get("type") for part in assistant["parts"] if part["type"] == "skill_studio"] == [
+        "skill_studio.questions"
+    ]
+
+
+def test_chat_history_does_not_restore_orphan_parts_outside_message_limit(monkeypatch, tmp_path):
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+    scope = ChatScope(kind="project", id="project-a", surface="freezone", canvas_id="canvas-a")
+
+    chat_store.append_message("admin", scope, "user", "旧请求", turn_id="turn-old")
+    chat_store.append_message("admin", scope, "assistant", "完整旧回复", turn_id="turn-old")
+    chat_store.append_ui_event(
+        "admin",
+        scope,
+        "turn-old",
+        {
+            "type": "assistant.message_parts",
+            "parts": [{"id": "text-old", "type": "text", "text": "残缺旧回复"}],
+        },
+    )
+    chat_store.append_message("admin", scope, "user", "新请求", turn_id="turn-new")
+    chat_store.append_message("admin", scope, "assistant", "完整新回复", turn_id="turn-new")
+
+    messages = chat_store.list_messages("admin", scope, limit=2)
+
+    assert [message["content"] for message in messages] == ["新请求", "完整新回复"]
+    assert all(message.get("turn_id") != "turn-old" for message in messages)
+
+
+def test_chat_scope_round_trips_freezone_canvas_payload() -> None:
+    scope = ChatScope.from_payload(
+        {
+            "kind": "project",
+            "id": "project-a",
+            "surface": "freezone",
+            "canvasId": "canvas-a",
+            "agentId": "agent-2",
+        }
+    )
+
+    assert scope == ChatScope(
+        kind="project",
+        id="project-a",
+        surface="freezone",
+        canvas_id="canvas-a",
+        agent_id="agent-2",
+    )
+    assert scope.to_dict() == {
+        "kind": "project",
+        "id": "project-a",
+        "surface": "freezone",
+        "canvasId": "canvas-a",
+        "agentId": "agent-2",
+    }
+
+
+def test_chat_scope_defaults_freezone_agent_to_main() -> None:
+    scope = ChatScope.from_payload(
+        {
+            "kind": "project",
+            "id": "project-a",
+            "surface": "freezone",
+            "canvasId": "canvas-a",
+        }
+    )
+
+    assert scope.agent_id == "main"
+    assert scope.to_dict()["agentId"] == "main"
+
+
+def test_hermes_workspace_profile_treats_freezone_agent_profiles_as_freezone() -> None:
+    from novelvideo.chat import hermes_pool
+
+    assert hermes_pool._workspace_profile_for_agent("freezone:agent-2", "freezone_canvas", "freezone") == "freezone"
+    assert hermes_pool._workspace_profile_for_agent("main", "default", None) == "director"
+
+
+def test_legacy_freezone_scope_still_uses_legacy_chat_db(monkeypatch, tmp_path):
+    state_root = tmp_path / "state"
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(state_root))
+
+    scope = ChatScope(kind="freezone", id="project-a")
+    chat_store.append_message("admin", scope, "user", "legacy")
+
+    assert chat_store.list_messages("admin", scope)[0]["content"] == "legacy"
+    assert (state_root / "admin" / "_freezone" / "project-a" / "chat.db").exists()
 
 
 def test_json_render_reply_normalizer_unwraps_fenced_ui_spec():
@@ -1130,6 +2864,98 @@ def test_extract_tool_chat_error_maps_ok_false_without_error_text():
     assert (
         chat_service._extract_tool_chat_error(payload)
         == "任务执行失败：接口返回 ok=false，但没有提供具体错误原因。"
+    )
+
+
+def test_freezone_suppresses_status_only_tool_lifecycle_failure():
+    payload = {
+        "sessionUpdate": "tool_call_update",
+        "status": "failed",
+    }
+
+    assert chat_service._suppress_freezone_tool_lifecycle_error(
+        payload,
+        tool_mode="freezone_canvas",
+    )
+    assert not chat_service._suppress_freezone_tool_lifecycle_error(
+        payload,
+        tool_mode="default",
+    )
+
+
+def test_freezone_suppresses_canvas_bridge_tool_lifecycle_failure():
+    payload = {
+        "sessionUpdate": "tool_call_update",
+        "status": "failed",
+        "content": [
+            {
+                "type": "content",
+                "content": {
+                    "type": "text",
+                    "text": json.dumps(
+                        {
+                            "ok": False,
+                            "tool_call_status": "failed",
+                            "canvas_apply_status": "failed",
+                            "errors": ["节点动作完成但未产出 imageUrl。"],
+                            "user_message": "节点动作完成但未产出 imageUrl。",
+                        },
+                        ensure_ascii=False,
+                    ),
+                },
+            }
+        ],
+    }
+
+    assert chat_service._suppress_freezone_tool_lifecycle_error(
+        payload,
+        tool_mode="freezone_canvas",
+    )
+
+
+def test_freezone_keeps_tool_lifecycle_failure_with_business_payload():
+    payload = {
+        "sessionUpdate": "tool_call_update",
+        "status": "failed",
+        "result": {
+            "status": "failed",
+            "error": "前端桥接执行失败",
+        },
+    }
+
+    assert not chat_service._suppress_freezone_tool_lifecycle_error(
+        payload,
+        tool_mode="freezone_canvas",
+    )
+
+
+def test_freezone_strips_status_only_lifecycle_failure_prefix():
+    text = "任务执行失败：当前状态为 failed。\n\n已触发「Sketch from selected background」技能。"
+
+    assert chat_service._strip_freezone_tool_lifecycle_failure_text(
+        text,
+        tool_mode="freezone_canvas",
+    ) == "已触发「Sketch from selected background」技能。"
+    assert chat_service._strip_freezone_tool_lifecycle_failure_text(
+        text,
+        tool_mode="default",
+    ) == text
+
+
+def test_freezone_hides_generic_tool_lifecycle_failure_error():
+    assert (
+        chat_service._visible_tool_chat_error_for_mode(
+            "任务执行失败：当前状态为 failed。",
+            tool_mode="freezone_canvas",
+        )
+        is None
+    )
+    assert (
+        chat_service._visible_tool_chat_error_for_mode(
+            "任务执行失败：当前状态为 failed。",
+            tool_mode="default",
+        )
+        == "任务执行失败：当前状态为 failed。"
     )
 
 

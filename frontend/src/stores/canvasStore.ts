@@ -46,7 +46,25 @@ import {
   nodeHasTargetHandle,
   isUpstreamConnectionAllowed,
 } from '@/features/canvas/domain/nodeRegistry';
-import { EXPORT_RESULT_DISPLAY_NAME } from '@/features/canvas/domain/nodeDisplay';
+import {
+  EXPORT_RESULT_DISPLAY_NAME,
+  isNodeUsingDefaultDisplayName,
+  withAutoTitleIndex,
+} from '@/features/canvas/domain/nodeDisplay';
+
+/**
+ * 副本发号：源节点用的还是默认名（含带序号的「文本1」）→ 丢掉标题重新发号，避免
+ * 副本与源节点同名；用户已自定义过标题则原样保留（复制出来同名是预期行为）。
+ */
+function withAutoTitleIndexForClone(
+  type: CanvasNodeType,
+  data: Partial<CanvasNodeData>,
+  existingNodes: ReadonlyArray<{ type?: string | null; data?: unknown }>,
+): Partial<CanvasNodeData> {
+  if (!isNodeUsingDefaultDisplayName(type, data)) return data;
+  const { displayName: _replacedByAutoTitle, ...rest } = data;
+  return withAutoTitleIndex(type, rest, existingNodes);
+}
 import {
   overflowingVideoReferenceEdgeIds,
   videoReferenceConnectionRejection,
@@ -61,6 +79,7 @@ import {
 } from '@/features/canvas/domain/viewportBookmarks';
 import { nodeCatalog } from '@/features/canvas/application/nodeCatalog';
 import { canvasNodeFactory } from '@/features/canvas/application/canvasServices';
+import { computeAutoLayout } from '@/features/canvas/application/autoLayout';
 import {
   aspectRatioFromImageDimensions,
   ensureAtLeastOneMinEdge,
@@ -153,6 +172,8 @@ interface CanvasState {
    * 会在节点下方重叠。功能浮层优先级更高。
    */
   activeOverlayNodeId: string | null;
+  /** 当前打开的打光编辑器目标节点 id。独立于节点选中态，点击聊天面板时不应关闭。 */
+  activeLightEditorNodeId: string | null;
   /**
    * 当前鼠标悬停的节点 id（由 Canvas 的 onNodeMouseEnter/Leave 维护，离开带短
    * 延迟，避免鼠标移到节点上方的浮动按钮栏时按钮提前消失）。供 NodeSpawnPlusOverlay
@@ -357,6 +378,7 @@ interface CanvasState {
   deleteEdge: (edgeId: string) => void;
   setSelectedNode: (nodeId: string | null) => void;
   setActiveOverlayNodeId: (nodeId: string | null) => void;
+  setActiveLightEditorNodeId: (nodeId: string | null) => void;
   setHoveredNodeId: (nodeId: string | null) => void;
   /** 请求将视口聚焦到目标节点；Canvas 处理完会通过 clearPendingFocus 复位。 */
   requestFocusNode: (nodeId: string) => void;
@@ -1121,6 +1143,39 @@ function maybeApplyImageAutoResize(node: CanvasNode, patch: Partial<CanvasNodeDa
   };
 }
 
+
+function pruneEmptyGroupNodes(nodes: CanvasNode[], protectedIds: Set<string>): CanvasNode[] {
+  let nextNodes = nodes;
+  let changed = true;
+
+  while (changed) {
+    changed = false;
+    const parentIds = new Set(
+      nextNodes
+        .map((node) => node.parentId)
+        .filter((parentId): parentId is string => Boolean(parentId))
+    );
+    const emptyGroupIds = new Set(
+      nextNodes
+        .filter(
+          (node) =>
+            node.type === CANVAS_NODE_TYPES.group &&
+            !protectedIds.has(node.id) &&
+            !isPresetManagedNode(node) &&
+            !parentIds.has(node.id)
+        )
+        .map((node) => node.id)
+    );
+
+    if (emptyGroupIds.size > 0) {
+      changed = true;
+      nextNodes = nextNodes.filter((node) => !emptyGroupIds.has(node.id));
+    }
+  }
+
+  return nextNodes;
+}
+
 export function resolveAbsolutePosition(
   node: CanvasNode,
   nodeMap: Map<string, CanvasNode>
@@ -1241,6 +1296,7 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
   pendingClearIntent: false,
   selectedNodeId: null,
   activeOverlayNodeId: null,
+  activeLightEditorNodeId: null,
   hoveredNodeId: null,
   pendingFocusNodeId: null,
   activeToolDialog: null,
@@ -1590,9 +1646,17 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
 
   addNode: (type, position, data = {}) => {
     const state = get();
+    // 没带标题的新节点补一个自动序号，标题写成「文本1」「图片节点2」这样，避免同类型
+    // 节点重名分不清（带了 displayName 的——如各类结果节点——不动）。
+    //
+    // 注意 displayName 必须一起写：各节点定义的 createDefaultData() 本来就把默认名
+    // 预填进 displayName 了，只塞 autoTitleIndex 不会改变渲染结果。同时写入 index 是
+    // 为了让 getDefaultNodeDisplayName 也算出带序号的默认名——isNodeUsingDefaultDisplayName
+    // 据此仍判定为「用的是默认名」（UploadNode 的自动改名依赖这一点）。
+    const dataWithAutoTitle = withAutoTitleIndex(type, data, state.nodes);
     const createdNode = maybeApplyImageAutoResize(
-      canvasNodeFactory.createNode(type, position, data),
-      data,
+      canvasNodeFactory.createNode(type, position, dataWithAutoTitle),
+      dataWithAutoTitle,
     );
     const newNode =
       createdNode.type === CANVAS_NODE_TYPES.skill && !createdNode.measured
@@ -1624,10 +1688,13 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
       x: source.position.x,
       y: source.position.y + (sourceHeight + 24) * index,
     };
-    const newNode = canvasNodeFactory.createNode(source.type, position, {
-      ...(source.data as Partial<CanvasNodeData>),
-      ...dataOverrides,
-    });
+    // 副本不能沿用源节点的标题/序号（会重号）：源节点用的是默认名时给副本重新发号。
+    const clonedData = withAutoTitleIndexForClone(
+      source.type,
+      { ...(source.data as Partial<CanvasNodeData>), ...dataOverrides },
+      state.nodes,
+    );
+    const newNode = canvasNodeFactory.createNode(source.type, position, clonedData);
 
     // Mirror the source's upstream connections so the clone resolves the same
     // references (上游图/文本) as the original generation.
@@ -1697,6 +1764,7 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
         }
       }
 
+      // 这条路径上面已经把标题改成「… - 副本」，天然不会与源节点重名，无需重新发号。
       const newNode = canvasNodeFactory.createNode(source.type, position, {
         ...(source.data as Partial<CanvasNodeData>),
         ...(nameOverrides as Partial<CanvasNodeData>),
@@ -2755,7 +2823,7 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
           deleteSet.delete(node.id);
         }
       }
-      const nextNodes = state.nodes
+      const nodesAfterDelete = state.nodes
         .filter((node) => !deleteSet.has(node.id))
         .map((node) => {
           if (!node.parentId || !deleteSet.has(node.parentId)) {
@@ -2772,8 +2840,17 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
             },
           };
         });
+      const protectedGroupIds = new Set(
+        existingIds.filter((nodeId) => state.nodes.some((node) => node.id === nodeId))
+      );
+      const nextNodes = pruneEmptyGroupNodes(nodesAfterDelete, protectedGroupIds);
+      const nextNodeIds = new Set(nextNodes.map((node) => node.id));
       const nextEdges = state.edges.filter(
-        (edge) => !deleteSet.has(edge.source) && !deleteSet.has(edge.target)
+        (edge) =>
+          !deleteSet.has(edge.source) &&
+          !deleteSet.has(edge.target) &&
+          nextNodeIds.has(edge.source) &&
+          nextNodeIds.has(edge.target)
       );
 
       const editSource: CanvasMutationSource = isDeleteToEmpty(
@@ -3656,17 +3733,39 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
         cursorY += item.size.height + GAP;
       }
     } else {
-      const cols = Math.ceil(Math.sqrt(ordered.length));
-      const cellW = Math.max(...ordered.map((item) => item.size.width)) + GAP;
-      const cellH = Math.max(...ordered.map((item) => item.size.height)) + GAP;
-      ordered.forEach((item, index) => {
-        const row = Math.floor(index / cols);
-        const col = index % cols;
-        targets.set(item.node.id, {
-          x: SIDE_PAD + col * cellW,
-          y: TOP_PAD + row * cellH,
-        });
-      });
+      // 「宫格排列」与多选工具条（MultiSelectionToolbar.handleArrange）用同一套算法：
+      // computeAutoLayout 的 Sugiyama 分层 + 连通分量 shelf 打包，有连线的父→子沿边
+      // 方向左→右分层、纵向按重心对齐。这里以前是自己算的 ceil(sqrt(n)) 等宽格子，
+      // 同一个菜单名两套实现，用户在两个工具条上点同名的项结果不一样。
+      //
+      // 子节点坐标本来就都相对同一个组，直接当独立坐标系喂进去即可；parentId 必须
+      // 清掉——computeAutoLayout 只处理顶层节点，带 parentId 的会被整批过滤掉。
+      const childIds = new Set(ordered.map((item) => item.node.id));
+      const layoutNodes = ordered.map((item) => ({
+        ...item.node,
+        parentId: undefined,
+      }));
+      const layoutEdges = state.edges.filter(
+        (edge) => childIds.has(edge.source) && childIds.has(edge.target),
+      );
+      const { positions } = computeAutoLayout(layoutNodes, layoutEdges);
+      // computeAutoLayout 把结果锚在输入的 min 坐标上（即子节点当前的左上角），这里
+      // 整体平移到组内边距，与 horizontal/vertical 两档的起点保持一致，组框才收得住。
+      let laidOutMinX = Number.POSITIVE_INFINITY;
+      let laidOutMinY = Number.POSITIVE_INFINITY;
+      for (const item of ordered) {
+        const pos = positions[item.node.id];
+        if (!pos) continue;
+        laidOutMinX = Math.min(laidOutMinX, pos.x);
+        laidOutMinY = Math.min(laidOutMinY, pos.y);
+      }
+      const shiftX = Number.isFinite(laidOutMinX) ? SIDE_PAD - laidOutMinX : 0;
+      const shiftY = Number.isFinite(laidOutMinY) ? TOP_PAD - laidOutMinY : 0;
+      for (const item of ordered) {
+        const pos = positions[item.node.id];
+        if (!pos) continue;
+        targets.set(item.node.id, { x: pos.x + shiftX, y: pos.y + shiftY });
+      }
     }
 
     // 收紧组框到刚好包住排列后的子节点。
@@ -3801,6 +3900,14 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
   setActiveOverlayNodeId: (nodeId) => {
     set((state) =>
       state.activeOverlayNodeId === nodeId ? state : { activeOverlayNodeId: nodeId }
+    );
+  },
+
+  setActiveLightEditorNodeId: (nodeId) => {
+    set((state) =>
+      state.activeLightEditorNodeId === nodeId
+        ? state
+        : { activeLightEditorNodeId: nodeId }
     );
   },
 

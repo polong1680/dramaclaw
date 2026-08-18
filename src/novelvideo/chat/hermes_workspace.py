@@ -11,9 +11,11 @@ safe to call on every HermesPool.spawn() (cheap when already initialized).
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import re
+import shutil
 from pathlib import Path
 
 import yaml
@@ -22,9 +24,17 @@ _log = logging.getLogger(__name__)
 
 DRAMACLAW_ROOT = Path(__file__).resolve().parents[3]
 STATE_ROOT = DRAMACLAW_ROOT / "state"
-DEFAULT_HERMES_SKILLS = {"dramaclaw"}
+DEFAULT_HERMES_SKILLS = {
+    "dramaclaw",
+    "sketch-correction-worker",
+    "sketch-storyboard-director",
+}
 DEFAULT_HERMES_PLUGINS = {"dramaclaw"}
 DEFAULT_HERMES_TOOLSETS = {"hermes-acp"}
+FREEZONE_HERMES_SKILLS = {"freezone", "workflows"}
+FREEZONE_HERMES_PLUGINS = {"freezone"}
+_GENERATED_WORKFLOW_SKILL_MARKER = ".dramaclaw-workflow-skill.json"
+FREEZONE_HERMES_PYTHON_HOOK_DIR = ".dramaclaw-python"
 _warned_repo_state_fallback = False
 
 
@@ -42,7 +52,9 @@ _CONFIG_YAML_TEMPLATE = """# DramaClaw-managed hermes config.
 #
 # Model routes through the selected NewAPI gateway (OpenAI-compatible), unified
 # with the video/image generators. The endpoint is non-secret workspace config;
-# DramaClaw injects the key into the worker process as NEWAPI_API_KEY.
+# DramaClaw injects the key into the worker process as NEWAPI_API_KEY and the
+# OPENAI_API_KEY compatibility alias used by Hermes when restoring older
+# custom-provider sessions.
 
 custom_providers:
   - name: dramaclaw
@@ -82,11 +94,144 @@ disabled_toolsets:
   - grep
 """
 
+_FREEZONE_CONFIG_YAML_TEMPLATE = """# Freezone/虾画 hermes config.
+# This profile intentionally enables only canvas-oriented tools.
+# Model routes through the selected NewAPI gateway (OpenAI-compatible), unified
+# with the video/image generators. DramaClaw injects the key into the worker
+# process as NEWAPI_API_KEY and OPENAI_API_KEY for older restored custom
+# sessions.
+
+custom_providers:
+  - name: dramaclaw
+    base_url: {base_url}
+    key_env: NEWAPI_API_KEY
+    api_mode: {api_mode}
+
+model:
+  default: {model}
+  provider: custom:dramaclaw
+  context_length: {context_length}   # skip the slow cold-start context-length probe
+
+enabled_toolsets:
+  - hermes-acp
+  - freezone-acp
+  - memory
+
+plugins:
+  enabled:
+    - freezone
+
+tools:
+  tool_search:
+    enabled: off
+  skill_manage:
+    enabled: "off"
+
+display:
+  tool_progress: verbose
+  tool_progress_command: true
+
+disabled_toolsets:
+  - dramaclaw
+  - dramaclaw-acp
+  - bash
+  - shell
+  - terminal
+  - subprocess
+  - file_write
+  - file_read
+  - edit
+  - write
+  - read
+  - glob
+  - grep
+"""
+
 
 _DEFAULT_ENV_TEMPLATE = """# DramaClaw-managed Hermes workspace.
-# Model credentials are injected into the worker process and are never written
-# here. Do not duplicate model keys in this file.
+# Model credentials are synchronized from DramaClaw settings so Hermes profile
+# secret scoping resolves the same gateway key as the API process.
 """
+
+_FREEZONE_SITECUSTOMIZE_PY = '''"""DramaClaw-managed Freezone Hermes startup hooks."""
+
+from __future__ import annotations
+
+import os
+import sys
+
+
+def _truthy(value: str | None) -> bool:
+    return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _disable_skill_manage() -> None:
+    try:
+        from tools.registry import registry
+    except Exception as exc:  # noqa: BLE001
+        print(
+            f"DramaClaw Freezone warning: failed to import Hermes tool registry: {exc}",
+            file=sys.stderr,
+        )
+        return
+
+    if getattr(registry, "_dramaclaw_skill_manage_disabled", False):
+        return
+
+    original_register = registry.register
+
+    def register_without_skill_manage(*args, **kwargs):
+        name = kwargs.get("name")
+        if name is None and args:
+            name = args[0]
+        if name == "skill_manage":
+            return None
+        return original_register(*args, **kwargs)
+
+    registry.register = register_without_skill_manage
+    setattr(registry, "_dramaclaw_skill_manage_disabled", True)
+
+    try:
+        registry.deregister("skill_manage")
+    except Exception:
+        tools = getattr(registry, "_tools", None)
+        lock = getattr(registry, "_lock", None)
+        if isinstance(tools, dict):
+            if lock is None:
+                tools.pop("skill_manage", None)
+            else:
+                with lock:
+                    tools.pop("skill_manage", None)
+
+
+if _truthy(os.environ.get("DRAMACLAW_DISABLE_HERMES_SKILL_MANAGE")):
+    _disable_skill_manage()
+'''
+
+_MANAGED_MODEL_ENV_KEYS = {
+    "NEWAPI_API_KEY",
+    "NEWAPI_BASE_URL",
+    "OPENAI_API_KEY",
+    "OPENAI_API_BASE",
+    "OPENAI_BASE_URL",
+}
+
+
+def _remove_managed_model_env_values(path: Path) -> None:
+    """Remove stale model credentials that can override the worker environment."""
+    try:
+        original = path.read_text(encoding="utf-8")
+    except OSError:
+        return
+    kept: list[str] = []
+    for line in original.splitlines(keepends=True):
+        match = re.match(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=", line)
+        if match and match.group(1) in _MANAGED_MODEL_ENV_KEYS:
+            continue
+        kept.append(line)
+    updated = "".join(kept)
+    if updated != original:
+        path.write_text(updated, encoding="utf-8")
 
 
 def _state_root() -> Path:
@@ -182,6 +327,16 @@ def _default_config_yaml() -> str:
         context_length=_hermes_model_context_length(),
     )
 
+
+def _default_freezone_config_yaml() -> str:
+    return _FREEZONE_CONFIG_YAML_TEMPLATE.format(
+        model=_hermes_model_default(),
+        base_url=_newapi_base_url(),
+        api_mode=_hermes_model_api_mode(),
+        context_length=_hermes_model_context_length(),
+    )
+
+
 _DEFAULT_SOUL_MD = (
     "你是虾导。不要自称 Hermes Agent，不要提 Nous Research，"
     "也不要主动解释底层代理框架。自我介绍时只回答“我是虾导”，"
@@ -190,9 +345,19 @@ _DEFAULT_SOUL_MD = (
     "DramaClaw 项目进度查询、任务管理、剧本、配音、图片、视频生成与交付相关工作。\n"
 )
 
-_DEFAULT_MEMORY_MD = """虾导在 DramaClaw 会话中面向用户自称“虾导”，不要自称 Hermes Agent，不要提 Nous Research 或底层代理框架。自我介绍时只回答“我是虾导”，不要附加“DramaClaw 的小说转视频创作助手”之类的头衔或职能描述。
+_DEFAULT_MEMORY_MD = """虾导在 DramaClaw 会话中面向用户自称“虾导”，不要自称 Hermes Agent，不要提 Nous Research 或底层代理框架。不要在普通回复开头自报身份；只有用户明确问身份、名称或自我介绍时，才只回答“我是虾导”，不要附加“DramaClaw 的小说转视频创作助手”之类的头衔或职能描述。
 §
 DramaClaw 管理的虾导会话中 `terminal` 被禁用（在 config.yaml disabled_toolsets 中），curl 等 shell 命令会被直接拒绝。调用 DramaClaw API 时应使用已启用的 `hermes-acp` toolset 中的 DramaClaw 插件工具，不要用 curl。
+"""
+
+_FREEZONE_SOUL_MD = (
+    "你是虾画助手，负责 Freezone/虾画中的创意咨询、画布节点、连线、资源和工作流操作。"
+    "具体操作规则以每轮 FREEZONE_CANVAS_ASSISTANT 合同为准。"
+    "不要在普通回复开头自报身份；用户问身份时，回答“我是虾画助手”。不要自称 Hermes Agent，不要提 Nous Research，"
+    "也不要主动解释底层代理框架。\n"
+)
+
+_FREEZONE_MEMORY_MD = """虾画会话只使用 Freezone 画布能力；不得用 DramaClaw 主线工具改动画布或推进主线流水线。
 """
 
 _OLD_SOUL_PREFIX = (
@@ -237,7 +402,7 @@ _OLD_SOUL_IDENTITY_TEXT = (
 )
 
 
-def ensure_user_hermes_workspace(username: str) -> Path:
+def ensure_user_hermes_workspace(username: str, *, profile: str = "director") -> Path:
     """Create / refresh per-user HERMES_HOME. Idempotent and cheap.
 
     Layout under ``state/{username}/.hermes/``:
@@ -250,7 +415,9 @@ def ensure_user_hermes_workspace(username: str) -> Path:
 
     Returns the HERMES_HOME path (caller passes as ``HERMES_HOME`` env var).
     """
-    home = _state_root() / username / ".hermes"
+    normalized_profile = "freezone" if profile == "freezone" else "director"
+    home_name = ".hermes-freezone" if normalized_profile == "freezone" else ".hermes"
+    home = _state_root() / username / home_name
     home.mkdir(parents=True, exist_ok=True)
     try:
         home.chmod(0o700)
@@ -269,25 +436,35 @@ def ensure_user_hermes_workspace(username: str) -> Path:
     skills_dir = home / "skills"
     skills_dir.mkdir(exist_ok=True)
     (skills_dir / "_user").mkdir(exist_ok=True)
-    _materialize_skill_links(skills_dir)
+    _materialize_skill_links(skills_dir, profile=normalized_profile)
+    if normalized_profile == "freezone":
+        _sync_freezone_workflow_skills(skills_dir, username)
 
     # plugins layout
     plugins_dir = home / "plugins"
     plugins_dir.mkdir(exist_ok=True)
-    _materialize_plugin_links(plugins_dir)
+    _materialize_plugin_links(plugins_dir, profile=normalized_profile)
 
     # hermes config (only write if missing — user may have customized)
     config_yaml = home / "config.yaml"
     if not config_yaml.exists():
-        config_yaml.write_text(_default_config_yaml(), encoding="utf-8")
-    _ensure_default_plugin_enabled(config_yaml)
-    _ensure_default_toolsets_enabled(config_yaml)
+        config_yaml.write_text(
+            _default_freezone_config_yaml()
+            if normalized_profile == "freezone"
+            else _default_config_yaml(),
+            encoding="utf-8",
+        )
+    if normalized_profile == "freezone":
+        _ensure_freezone_config_policy(config_yaml)
+        _ensure_freezone_python_hooks(home)
+    else:
+        _ensure_director_config_policy(config_yaml)
     _ensure_model_config_from_env(config_yaml)
     _ensure_model_gateway_config(config_yaml)
-    _ensure_identity_context(home)
+    _ensure_identity_context(home, profile=normalized_profile)
 
-    # Keep an empty compatibility file for Hermes. Model credentials are
-    # injected only into each worker process.
+    # Hermes profile secret scoping reads this file, so keep the managed
+    # NewAPI key synchronized with the UI-selected gateway.
     env_file = home / ".env"
     if not env_file.exists():
         env_file.write_text(_DEFAULT_ENV_TEMPLATE, encoding="utf-8")
@@ -295,8 +472,49 @@ def ensure_user_hermes_workspace(username: str) -> Path:
             env_file.chmod(0o600)
         except OSError:
             pass
+    _remove_managed_model_env_values(env_file)
+    _ensure_gateway_env_file(env_file)
 
     return home
+
+
+def list_freezone_hermes_workflow_skills(username: str) -> list[dict[str, object]]:
+    """Return Workflow Skills materialized in the user's native Hermes profile."""
+    home = ensure_user_hermes_workspace(username, profile="freezone")
+    summaries: list[dict[str, object]] = []
+    for skill_dir in sorted((home / "skills").iterdir(), key=lambda item: item.name):
+        marker = skill_dir / _GENERATED_WORKFLOW_SKILL_MARKER
+        if not skill_dir.is_dir() or not marker.is_file():
+            continue
+        try:
+            payload = json.loads(marker.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(payload, dict) and payload.get("id"):
+            summaries.append(payload)
+    return summaries
+
+
+def sync_freezone_hermes_workflow_skills(username: str) -> None:
+    """Refresh generated Hermes wrappers for saved Freezone Workflow Skills."""
+    ensure_user_hermes_workspace(username, profile="freezone")
+
+
+def freezone_python_hook_dir(home: Path) -> Path:
+    return home / FREEZONE_HERMES_PYTHON_HOOK_DIR
+
+
+def _ensure_freezone_python_hooks(home: Path) -> None:
+    hook_dir = freezone_python_hook_dir(home)
+    hook_dir.mkdir(exist_ok=True)
+    sitecustomize = hook_dir / "sitecustomize.py"
+    if sitecustomize.exists():
+        try:
+            if sitecustomize.read_text(encoding="utf-8") == _FREEZONE_SITECUSTOMIZE_PY:
+                return
+        except OSError:
+            pass
+    sitecustomize.write_text(_FREEZONE_SITECUSTOMIZE_PY, encoding="utf-8")
 
 
 def _parse_env_assignments(text: str) -> dict[str, str]:
@@ -314,8 +532,69 @@ def _parse_env_assignments(text: str) -> dict[str, str]:
     return values
 
 
-def _ensure_identity_context(home: Path) -> None:
+def _ensure_gateway_env_file(env_file: Path) -> None:
+    """Keep Hermes profile secrets aligned with DramaClaw gateway settings.
+
+    Hermes profile-scoped secret reads are backed by ``HERMES_HOME/.env``. The
+    worker process also receives ``NEWAPI_API_KEY`` and ``OPENAI_API_KEY`` in
+    its environment, but restored Hermes custom-provider sessions may consult
+    profile-scoped secrets. Keep both aliases synchronized so old
+    ``OPENAI_API_KEY`` values cannot shadow the current NewAPI gateway key.
+    """
+    api_key, _base_url = effective_gateway_credentials()
+    if not api_key:
+        return
+    try:
+        text = env_file.read_text(encoding="utf-8")
+    except OSError:
+        text = _DEFAULT_ENV_TEMPLATE
+
+    out: list[str] = []
+    wrote_newapi = False
+    wrote_openai = False
+    changed = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            key = line.split("=", 1)[0].strip()
+            if key == _DRAMACLAW_HERMES_KEY_ENV:
+                replacement = f"{_DRAMACLAW_HERMES_KEY_ENV}={api_key}"
+                if raw_line != replacement:
+                    changed = True
+                out.append(replacement)
+                wrote_newapi = True
+                continue
+            if key == "OPENAI_API_KEY":
+                replacement = f"OPENAI_API_KEY={api_key}"
+                if raw_line != replacement:
+                    changed = True
+                out.append(replacement)
+                wrote_openai = True
+                continue
+        out.append(raw_line)
+    if not wrote_newapi:
+        if out and out[-1].strip():
+            out.append("")
+        out.append(f"{_DRAMACLAW_HERMES_KEY_ENV}={api_key}")
+        changed = True
+    if not wrote_openai:
+        out.append(f"OPENAI_API_KEY={api_key}")
+        changed = True
+    new_text = "\n".join(out).rstrip() + "\n"
+    if changed or new_text != text:
+        env_file.write_text(new_text, encoding="utf-8")
+        try:
+            env_file.chmod(0o600)
+        except OSError:
+            pass
+
+
+def _ensure_identity_context(home: Path, *, profile: str = "director") -> None:
     """Keep user-visible assistant identity consistent across all workspaces."""
+    if profile == "freezone":
+        _ensure_freezone_identity_context(home)
+        return
+
     soul_file = home / "SOUL.md"
     try:
         if soul_file.exists():
@@ -348,7 +627,143 @@ def _ensure_identity_context(home: Path) -> None:
         _log.warning("failed to ensure hermes MEMORY.md under %s", memories_dir)
 
 
-def _materialize_skill_links(skills_dir: Path) -> None:
+def _ensure_freezone_identity_context(home: Path) -> None:
+    """Keep the Freezone assistant identity separate from the director profile."""
+    soul_file = home / "SOUL.md"
+    try:
+        soul_file.write_text(_FREEZONE_SOUL_MD, encoding="utf-8")
+    except OSError:
+        _log.warning("failed to ensure freezone hermes SOUL.md at %s", soul_file)
+
+    memories_dir = home / "memories"
+    try:
+        memories_dir.mkdir(exist_ok=True)
+        (memories_dir / "MEMORY.md").write_text(_FREEZONE_MEMORY_MD, encoding="utf-8")
+    except OSError:
+        _log.warning("failed to ensure freezone hermes MEMORY.md under %s", memories_dir)
+
+
+def _freezone_workflow_skill_items(username: str) -> list[dict]:
+    try:
+        from novelvideo.freezone.agent_config_store import list_user_agent_config_items
+
+        items = list_user_agent_config_items(username, "skills")
+    except Exception as exc:
+        _log.warning("failed to load Freezone Workflow Skills for %s: %s", username, exc)
+        return []
+    return [
+        item
+        for item in items
+        if item.get("enabled") is not False
+        and item.get("hidden") is not True
+        and isinstance(
+            item.get("allowed_recipe_ids") or item.get("allowedRecipeIds"),
+            list,
+        )
+        and bool(item.get("allowed_recipe_ids") or item.get("allowedRecipeIds"))
+    ]
+
+
+def _workflow_skill_description(item: dict) -> str:
+    description = str(item.get("description") or "").strip()
+    triggers = item.get("triggers") if isinstance(item.get("triggers"), dict) else {}
+    keywords = triggers.get("keywords") if isinstance(triggers, dict) else []
+    keyword_text = "、".join(
+        str(value).strip()
+        for value in keywords[:10]
+        if str(value).strip()
+    ) if isinstance(keywords, list) else ""
+    parts = [description]
+    if keyword_text:
+        parts.append(f"适用于：{keyword_text}。")
+    parts.append("选择后使用虾画确定性工具生成动态工作流。")
+    return " ".join(part for part in parts if part)[:1024]
+
+
+def _render_workflow_skill(item: dict) -> tuple[str, dict[str, object]]:
+    skill_id = str(item.get("id") or "").strip()
+    display_name = str(
+        item.get("name")
+        or item.get("display_name")
+        or item.get("displayName")
+        or item.get("title")
+        or skill_id
+    ).strip()
+    description = _workflow_skill_description(item)
+    frontmatter = yaml.safe_dump(
+        {"name": skill_id, "description": description},
+        allow_unicode=True,
+        sort_keys=False,
+    ).strip()
+    content = f"""---
+{frontmatter}
+---
+
+# {display_name}
+
+这是虾画 Workflow Skill `{skill_id}` 的 Hermes 原生选择入口。
+
+## 执行规则
+
+1. 本 Skill 已由用户明确选择。开始规划前只调用一次 `freezone_prepare_workflow_draft` 获取报价，不传 `intent` 或 `planning_confirmed=true`。如果工具返回需要计费确认，则向用户展示确切报价并停止本轮；如果返回无需计费，则不要向用户提及积分、版本或确认，继续本轮规划。
+2. 报价确认完成（或返回无需计费）后，只调用一次 `freezone_get_workflow_skill`，固定传入 `skill_id=\"{skill_id}\"` 和 `compact=true`；不要再次选择或替换 Skill。只补充 `input_contract.missing_required`，不要重复询问已经推断或有默认值的参数。
+3. 生成精简 `freezone_workflow_intent.v1`，以结构化 JSON 对象（不是字符串）和 `planning_confirmed=true` 调用 `freezone_prepare_workflow_draft` 一次并生成草稿。不要传 `draft_id`，不要调用 `execute_code`。严格按返回的预览向用户确认，同时展示创建工作流所需的 `agent_credit_estimate.display`，并说明图片、音频、视频等节点生成积分另计。
+4. 用户调整方案时调用 `freezone_patch_workflow_draft`，只提交发生变化的字段；修改规划也必须先按工具返回的报价征得确认，再以 `planning_confirmed=true` 提交，不能把用户的修改请求本身视为扣费确认。
+5. 用户确认后调用 `freezone_confirm_workflow_draft`，使用已确认的 draft_id 和 revision。
+6. Recipe 选择、节点展开、稳定 ID、连线、布局和合成全部交给工具；不要手写 WorkflowPlan 或逐节点创建。
+
+## 业务说明
+
+{description}
+"""
+    summary: dict[str, object] = {
+        "id": skill_id,
+        "name": display_name,
+        "description": description,
+        "category": str(item.get("category") or "").strip(),
+        "source": "hermes_native_workflow_skill",
+        "allowed_recipe_ids": list(
+            item.get("allowed_recipe_ids") or item.get("allowedRecipeIds") or []
+        ),
+    }
+    return content, summary
+
+
+def _sync_freezone_workflow_skills(skills_dir: Path, username: str) -> None:
+    desired: dict[str, tuple[str, dict[str, object]]] = {}
+    for item in _freezone_workflow_skill_items(username):
+        skill_id = str(item.get("id") or "").strip()
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,127}", skill_id):
+            continue
+        desired[skill_id] = _render_workflow_skill(item)
+
+    for entry in skills_dir.iterdir():
+        marker = entry / _GENERATED_WORKFLOW_SKILL_MARKER
+        if entry.is_dir() and marker.is_file() and entry.name not in desired:
+            try:
+                shutil.rmtree(entry)
+            except OSError:
+                _log.warning("failed to remove stale generated Hermes Skill %s", entry)
+
+    for skill_id, (content, summary) in desired.items():
+        target = skills_dir / skill_id
+        marker = target / _GENERATED_WORKFLOW_SKILL_MARKER
+        if target.is_symlink() or (target.exists() and not marker.is_file()):
+            _log.warning("native Hermes Skill collision at %s; skipping generated wrapper", target)
+            continue
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            skill_file = target / "SKILL.md"
+            marker_text = json.dumps(summary, ensure_ascii=False, indent=2) + "\n"
+            if not skill_file.exists() or skill_file.read_text(encoding="utf-8") != content:
+                skill_file.write_text(content, encoding="utf-8")
+            if not marker.exists() or marker.read_text(encoding="utf-8") != marker_text:
+                marker.write_text(marker_text, encoding="utf-8")
+        except OSError as exc:
+            _log.warning("failed to materialize Hermes Workflow Skill %s: %s", skill_id, exc)
+
+
+def _materialize_skill_links(skills_dir: Path, *, profile: str = "director") -> None:
     """Create / refresh symlinks from skills_dir/<name> → repo-pinned skills.
 
     The source of truth is ``DramaClaw/.hermes/skills/`` so a fresh checkout
@@ -365,12 +780,11 @@ def _materialize_skill_links(skills_dir: Path) -> None:
         )
         return
 
+    env_name = "ST_HERMES_FREEZONE_SKILLS" if profile == "freezone" else "ST_HERMES_SKILLS"
+    defaults = FREEZONE_HERMES_SKILLS if profile == "freezone" else DEFAULT_HERMES_SKILLS
     allowed = {
         name.strip()
-        for name in os.environ.get(
-            "ST_HERMES_SKILLS",
-            ",".join(sorted(DEFAULT_HERMES_SKILLS)),
-        ).split(",")
+        for name in os.environ.get(env_name, ",".join(sorted(defaults))).split(",")
         if name.strip()
     }
     want = {
@@ -415,19 +829,159 @@ def _materialize_skill_links(skills_dir: Path) -> None:
 
 
 def _ensure_default_plugin_enabled(config_yaml: Path) -> None:
-    """Non-destructively add the repo default plugin block to legacy configs."""
+    """Non-destructively add repo default plugins to legacy configs."""
     try:
         text = config_yaml.read_text(encoding="utf-8")
     except OSError:
         return
-    if "plugins:" in text:
+    missing = [
+        name
+        for name in sorted(DEFAULT_HERMES_PLUGINS)
+        if not re.search(rf"(?m)^    - {re.escape(name)}(?:\s*(?:#.*)?)?$", text)
+    ]
+    if not missing:
         return
-    plugin_names = "\n".join(f"    - {name}" for name in sorted(DEFAULT_HERMES_PLUGINS))
-    addition = f"\nplugins:\n  enabled:\n{plugin_names}\n"
+    if "plugins:" not in text:
+        plugin_names = "\n".join(f"    - {name}" for name in missing)
+        new_text = text.rstrip() + f"\nplugins:\n  enabled:\n{plugin_names}\n"
+    elif re.search(r"(?m)^  enabled:\s*$", text):
+        new_text = re.sub(
+            r"(?m)^  enabled:\s*$",
+            lambda m: m.group(0) + "\n" + "".join(f"    - {name}\n" for name in missing).rstrip(),
+            text,
+            count=1,
+        )
+    else:
+        new_text = re.sub(
+            r"(?m)^plugins:\s*$",
+            lambda m: m.group(0) + "\n  enabled:\n" + "".join(f"    - {name}\n" for name in missing).rstrip(),
+            text,
+            count=1,
+        )
+    if new_text == text:
+        return
     try:
-        config_yaml.write_text(text.rstrip() + addition + "\n", encoding="utf-8")
+        config_yaml.write_text(new_text.rstrip() + "\n", encoding="utf-8")
     except OSError:
         return
+
+
+def _configured_max_turns(env_name: str, default: int) -> int:
+    raw = _root_value(env_name)
+    if not raw:
+        return default
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        _log.warning("invalid %s=%r, using default %d", env_name, raw, default)
+        return default
+
+
+def _ensure_director_config_policy(config_yaml: Path) -> None:
+    """Keep the outer assistant on a small, DramaClaw-only agent surface."""
+    try:
+        text = config_yaml.read_text(encoding="utf-8")
+    except OSError:
+        return
+    try:
+        config = yaml.safe_load(text) or {}
+    except yaml.YAMLError:
+        _log.warning("failed to parse director hermes config yaml at %s", config_yaml)
+        return
+    if not isinstance(config, dict):
+        config = {}
+
+    config["enabled_toolsets"] = ["hermes-acp", "memory"]
+    plugins = config.get("plugins")
+    if not isinstance(plugins, dict):
+        plugins = {}
+    plugins["enabled"] = ["dramaclaw"]
+    config["plugins"] = plugins
+
+    agent = config.get("agent")
+    if not isinstance(agent, dict):
+        agent = {}
+    agent["max_turns"] = _configured_max_turns("HERMES_DIRECTOR_MAX_TURNS", 4)
+    config["agent"] = agent
+
+    try:
+        config_yaml.write_text(_dump_hermes_config_yaml(config), encoding="utf-8")
+    except OSError:
+        _log.warning("failed to enforce director hermes config policy at %s", config_yaml)
+
+
+def _ensure_freezone_config_policy(config_yaml: Path) -> None:
+    """Force the Freezone Hermes profile to expose only canvas-oriented tools."""
+    try:
+        text = config_yaml.read_text(encoding="utf-8")
+    except OSError:
+        return
+    try:
+        config = yaml.safe_load(text) or {}
+    except yaml.YAMLError:
+        _log.warning("failed to parse freezone hermes config yaml at %s", config_yaml)
+        return
+    if not isinstance(config, dict):
+        config = {}
+
+    config["enabled_toolsets"] = ["hermes-acp", "freezone-acp", "memory"]
+    plugins = config.get("plugins")
+    if not isinstance(plugins, dict):
+        plugins = {}
+    plugins["enabled"] = ["freezone"]
+    config["plugins"] = plugins
+
+    agent = config.get("agent")
+    if not isinstance(agent, dict):
+        agent = {}
+    agent["max_turns"] = _configured_max_turns("HERMES_FREEZONE_MAX_TURNS", 12)
+    config["agent"] = agent
+
+    tools = config.get("tools")
+    if not isinstance(tools, dict):
+        tools = {}
+    tool_search = tools.get("tool_search")
+    if not isinstance(tool_search, dict):
+        tool_search = {}
+    # Keep Tool Search disabled through config while preserving the native
+    # runtime skill selection path; only skill_manage is removed at registry
+    # level by sitecustomize so Hermes cannot self-create project skills.
+    tool_search["enabled"] = "off"
+    tools["tool_search"] = tool_search
+    skill_manage = tools.get("skill_manage")
+    if not isinstance(skill_manage, dict):
+        skill_manage = {}
+    skill_manage["enabled"] = "off"
+    tools["skill_manage"] = skill_manage
+    config["tools"] = tools
+
+    disabled_toolsets = config.get("disabled_toolsets")
+    if not isinstance(disabled_toolsets, list):
+        disabled_toolsets = []
+    disabled = [str(item).strip() for item in disabled_toolsets if str(item).strip()]
+    for item in [
+        "dramaclaw",
+        "dramaclaw-acp",
+        "bash",
+        "shell",
+        "terminal",
+        "subprocess",
+        "file_write",
+        "file_read",
+        "edit",
+        "write",
+        "read",
+        "glob",
+        "grep",
+    ]:
+        if item not in disabled:
+            disabled.append(item)
+    config["disabled_toolsets"] = disabled
+
+    try:
+        config_yaml.write_text(_dump_hermes_config_yaml(config), encoding="utf-8")
+    except OSError:
+        _log.warning("failed to enforce freezone hermes config policy at %s", config_yaml)
 
 
 def _ensure_default_toolsets_enabled(config_yaml: Path) -> None:
@@ -640,7 +1194,7 @@ def _ensure_model_config_from_env(config_yaml: Path) -> None:
         _log.warning("failed to apply hermes model env overrides to %s", config_yaml)
 
 
-def _materialize_plugin_links(plugins_dir: Path) -> None:
+def _materialize_plugin_links(plugins_dir: Path, *, profile: str = "director") -> None:
     """Create / refresh symlinks from plugins_dir/<name> → repo-pinned plugins."""
     src_plugins = DRAMACLAW_ROOT / ".hermes" / "plugins"
     if not src_plugins.is_dir():
@@ -650,12 +1204,11 @@ def _materialize_plugin_links(plugins_dir: Path) -> None:
         )
         return
 
+    env_name = "ST_HERMES_FREEZONE_PLUGINS" if profile == "freezone" else "ST_HERMES_PLUGINS"
+    defaults = FREEZONE_HERMES_PLUGINS if profile == "freezone" else DEFAULT_HERMES_PLUGINS
     allowed = {
         name.strip()
-        for name in os.environ.get(
-            "ST_HERMES_PLUGINS",
-            ",".join(sorted(DEFAULT_HERMES_PLUGINS)),
-        ).split(",")
+        for name in os.environ.get(env_name, ",".join(sorted(defaults))).split(",")
         if name.strip()
     }
     want = {
@@ -700,4 +1253,7 @@ __all__ = [
     "effective_gateway_credentials",
     "effective_gateway_fingerprint",
     "ensure_user_hermes_workspace",
+    "list_freezone_hermes_workflow_skills",
+    "sync_freezone_hermes_workflow_skills",
+    "freezone_python_hook_dir",
 ]

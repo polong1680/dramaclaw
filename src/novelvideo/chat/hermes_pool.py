@@ -20,13 +20,16 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import shutil
+import subprocess
 import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+from novelvideo import config
 from novelvideo.chat.hermes_sdk import HermesSdkClient, HermesSdkThread
 from novelvideo.chat.hermes_egress import (
     EgressBoundaryError,
@@ -37,6 +40,7 @@ from novelvideo.chat.hermes_workspace import (
     effective_gateway_credentials,
     effective_gateway_fingerprint,
     ensure_user_hermes_workspace,
+    freezone_python_hook_dir,
 )
 from novelvideo.ports import get_auth_session_port
 from novelvideo.ports.auth_contract import AgentSessionToken
@@ -48,6 +52,8 @@ DEFAULT_MAX_WORKERS = 50
 DEFAULT_TOKEN_TTL_SECS = 2 * 3600  # 2 hours
 DEFAULT_TOKEN_RENEW_SKEW_SECS = 15 * 60  # rotate 15 min before expiry
 DEFAULT_API_URL = "http://127.0.0.1:8780"
+DRAMACLAW_ROOT = Path(__file__).resolve().parents[3]
+_checked_hermes_versions: dict[Path, str] = {}
 
 
 class HermesDrainingError(RuntimeError):
@@ -107,6 +113,77 @@ def is_hermes_backend_available() -> bool:
     return _hermes_cli_path().exists()
 
 
+def _parse_hermes_version(output: str) -> tuple[int, int, int] | None:
+    match = re.search(r"Hermes Agent v(\d+)\.(\d+)\.(\d+)", output)
+    if not match:
+        return None
+    return tuple(int(part) for part in match.groups())
+
+
+def _required_hermes_version() -> tuple[str, tuple[int, int, int]]:
+    version_file = DRAMACLAW_ROOT / ".hermes-version"
+    try:
+        raw = version_file.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise RuntimeError(f"missing DramaClaw Hermes version file: {version_file}") from exc
+    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", raw)
+    if not match:
+        raise RuntimeError(f"invalid DramaClaw Hermes version requirement: {raw!r}")
+    return raw, tuple(int(part) for part in match.groups())
+
+
+def _ensure_supported_hermes_version(cli_path: Path) -> None:
+    if cli_path in _checked_hermes_versions:
+        return
+    required_text, required_version = _required_hermes_version()
+    try:
+        proc = subprocess.run(
+            [str(cli_path), "--version"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except Exception as exc:  # noqa: BLE001 - surface a clear startup error
+        raise RuntimeError(f"failed to check hermes version at {cli_path}: {exc}") from exc
+    output = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+    version = _parse_hermes_version(output)
+    if proc.returncode != 0 or version is None:
+        raise RuntimeError(
+            f"unable to determine hermes version from `{cli_path} --version`: {output[:500]}"
+        )
+    if version != required_version:
+        current = ".".join(str(part) for part in version)
+        raise RuntimeError(
+            f"hermes {current} does not match DramaClaw's pinned version {required_text}. "
+            "Run `scripts/setup-hermes.sh` and restart the API."
+        )
+    _checked_hermes_versions[cli_path] = output.splitlines()[0] if output else str(version)
+    _log.info("using %s", _checked_hermes_versions[cli_path])
+
+
+def _workspace_profile_for_agent(agent_profile: str, tool_mode: str, surface: str | None) -> str:
+    if str(surface or "").strip() == "freezone":
+        return "freezone"
+    if (agent_profile or "").strip().startswith("freezone"):
+        return "freezone"
+    if (tool_mode or "").strip() == "freezone_canvas":
+        return "freezone"
+    return "director"
+
+
+def canvas_bridge_dir_for_profile(home: Path, agent_profile: str) -> Path:
+    base = home / "tmp" / "supertale_canvas_command_bridge"
+    profile = (agent_profile or "").strip()
+    if not profile.startswith("freezone:"):
+        return base
+    safe_profile = "".join(
+        ch if ch.isalnum() or ch in {"-", "_"} else "_"
+        for ch in profile
+    ).strip("_")
+    return base / (safe_profile or "freezone_main")
+
+
 @dataclass
 class _WorkerSlot:
     """One per active user."""
@@ -116,8 +193,12 @@ class _WorkerSlot:
     thread: HermesSdkThread
     token: AgentSessionToken
     model: str | None = None
+    agent_profile: str = "main"
+    tool_mode: str = "default"
     scope_kind: str = "home"
     project_id: str | None = None
+    surface: str | None = None
+    canvas_id: str | None = None
     gateway_fingerprint: str = ""
     last_used: float = field(default_factory=time.time)
     state: str = "active"
@@ -171,7 +252,8 @@ class HermesPool:
         token_renew_skew_secs: int = DEFAULT_TOKEN_RENEW_SKEW_SECS,
     ) -> None:
         self._slots: dict[str, _WorkerSlot] = {}
-        self._session_ids: dict[str, dict[tuple[str, str | None], str]] = {}
+        self._session_ids: dict[str, dict[tuple[str, str, str | None, str | None], str]] = {}
+        self._dirty_profiles: set[str] = set()
         self._lock = asyncio.Lock()
         self._idle_kill_secs = idle_kill_secs
         self._max_workers = max_workers
@@ -209,8 +291,12 @@ class HermesPool:
         username: str,
         *,
         model: str | None = None,
+        agent_profile: str = "main",
+        tool_mode: str = "default",
         scope_kind: str = "home",
         project_id: str | None = None,
+        surface: str | None = None,
+        canvas_id: str | None = None,
         egress_project_id: str | None = None,
         requester_user_id: str | None = None,
         authorization: HermesLaunchAuthorization | None = None,
@@ -226,15 +312,22 @@ class HermesPool:
         context — so the admission re-check in ``build_hermes_child_env`` keeps
         an independent source to compare against.
         """
+        slot_key = self._slot_key(username, agent_profile)
+        normalized_surface = (
+            str(surface or "").strip()
+            or ("freezone" if _workspace_profile_for_agent(agent_profile, tool_mode, surface) == "freezone" else "")
+            or None
+        )
+        normalized_canvas_id = str(canvas_id or "").strip() or None
         authz_generation = await self._authz_generation(username)
         async with self._lock:
-            slot = self._slots.get(username)
+            slot = self._slots.get(slot_key)
             if slot is not None and authorization is not None:
                 slot.state = "draining"
                 if slot.active_turns or not await self._close_slot(slot, strict=True):
                     raise HermesDrainingError()
                 slot.state = "closed"
-                self._slots.pop(username, None)
+                self._slots.pop(slot_key, None)
                 slot = None
             if slot is not None:
                 if authz_generation > slot.authz_generation:
@@ -243,40 +336,77 @@ class HermesPool:
                         slot, strict=True
                     ):
                         slot.state = "closed"
-                        self._slots.pop(username, None)
+                        self._slots.pop(slot_key, None)
                 if slot.state != "active":
                     raise HermesDrainingError()
                 slot.authz_generation = authz_generation
-                if bool(getattr(slot.thread, "is_closed", False)):
+                if slot_key in self._dirty_profiles:
+                    self._dirty_profiles.discard(slot_key)
                     slot = await self._rotate_slot_locked(
                         slot,
                         model=model,
+                        agent_profile=agent_profile,
+                        tool_mode=tool_mode,
                         scope_kind=scope_kind,
                         project_id=project_id,
+                        surface=normalized_surface,
+                        canvas_id=normalized_canvas_id,
+                        reason="profile-dirty",
+                        resume_existing_session=False,
+                    )
+                elif bool(getattr(slot.thread, "is_closed", False)):
+                    slot = await self._rotate_slot_locked(
+                        slot,
+                        model=model,
+                        agent_profile=agent_profile,
+                        tool_mode=tool_mode,
+                        scope_kind=scope_kind,
+                        project_id=project_id,
+                        surface=normalized_surface,
+                        canvas_id=normalized_canvas_id,
                         reason="thread-closed",
                     )
                 elif slot.gateway_fingerprint != effective_gateway_fingerprint():
                     slot = await self._rotate_slot_locked(
                         slot,
                         model=model,
+                        agent_profile=agent_profile,
+                        tool_mode=tool_mode,
                         scope_kind=scope_kind,
                         project_id=project_id,
+                        surface=normalized_surface,
+                        canvas_id=normalized_canvas_id,
                         reason="model-gateway-change",
                     )
                 elif self._token_needs_renewal(slot):
                     slot = await self._rotate_slot_locked(
                         slot,
                         model=model,
+                        agent_profile=agent_profile,
+                        tool_mode=tool_mode,
                         scope_kind=scope_kind,
                         project_id=project_id,
+                        surface=normalized_surface,
+                        canvas_id=normalized_canvas_id,
                         reason="agent-session-renewal",
                     )
-                elif slot.scope_kind != scope_kind or slot.project_id != project_id:
+                elif (
+                    slot.scope_kind != scope_kind
+                    or slot.project_id != project_id
+                    or slot.agent_profile != agent_profile
+                    or slot.tool_mode != tool_mode
+                    or slot.surface != normalized_surface
+                    or slot.canvas_id != normalized_canvas_id
+                ):
                     slot = await self._rotate_slot_locked(
                         slot,
                         model=model,
+                        agent_profile=agent_profile,
+                        tool_mode=tool_mode,
                         scope_kind=scope_kind,
                         project_id=project_id,
+                        surface=normalized_surface,
+                        canvas_id=normalized_canvas_id,
                         reason="scope-env-change",
                     )
                 else:
@@ -285,17 +415,22 @@ class HermesPool:
                 return _ManagedHermesThread(self, slot)  # type: ignore[return-value]
 
             await self._evict_lru_if_full()
+            self._dirty_profiles.discard(slot_key)
             slot = await self._spawn_locked(
                 username,
                 model=model,
+                agent_profile=agent_profile,
+                tool_mode=tool_mode,
                 scope_kind=scope_kind,
                 session_project_id=project_id,
+                surface=normalized_surface,
+                canvas_id=normalized_canvas_id,
                 egress_project_id=egress_project_id,
                 requester_user_id=requester_user_id,
                 authorization=authorization,
             )
             slot.authz_generation = authz_generation
-            self._slots[username] = slot
+            self._slots[slot_key] = slot
             # Ensure background reaper is running
             if self._cleanup_task is None or self._cleanup_task.done():
                 self._cleanup_task = asyncio.create_task(self._reaper_loop())
@@ -303,13 +438,14 @@ class HermesPool:
 
     async def _begin_turn(self, slot: _WorkerSlot) -> None:
         authz_generation = await self._authz_generation(slot.username)
+        slot_key = self._slot_key(slot.username, slot.agent_profile)
         async with self._lock:
             if authz_generation > slot.authz_generation:
                 slot.state = "draining"
                 if slot.active_turns == 0 and await self._close_slot(slot, strict=True):
                     slot.state = "closed"
-                    self._slots.pop(slot.username, None)
-            if self._slots.get(slot.username) is not slot or slot.state != "active":
+                    self._slots.pop(slot_key, None)
+            if self._slots.get(slot_key) is not slot or slot.state != "active":
                 raise HermesDrainingError()
             slot.authz_generation = authz_generation
             slot.active_turns += 1
@@ -324,16 +460,84 @@ class HermesPool:
             if slot.state == "draining" and slot.active_turns == 0:
                 if await self._close_slot(slot, strict=True):
                     slot.state = "closed"
-                    if self._slots.get(slot.username) is slot:
-                        self._slots.pop(slot.username, None)
+                    slot_key = self._slot_key(slot.username, slot.agent_profile)
+                    if self._slots.get(slot_key) is slot:
+                        self._slots.pop(slot_key, None)
+
+    async def reset_for_user(
+        self,
+        username: str,
+        *,
+        model: str | None = None,
+        agent_profile: str = "main",
+        tool_mode: str = "default",
+        scope_kind: str = "home",
+        project_id: str | None = None,
+        surface: str | None = None,
+        canvas_id: str | None = None,
+    ) -> HermesSdkThread:
+        """Discard a cached Hermes session and start a fresh one for this scope."""
+        slot_key = self._slot_key(username, agent_profile)
+        normalized_surface = (
+            str(surface or "").strip()
+            or ("freezone" if _workspace_profile_for_agent(agent_profile, tool_mode, surface) == "freezone" else "")
+            or None
+        )
+        normalized_canvas_id = str(canvas_id or "").strip() or None
+        async with self._lock:
+            old_slot = self._slots.pop(slot_key, None)
+            self._forget_session(
+                username,
+                scope_kind,
+                project_id,
+                agent_profile,
+                normalized_canvas_id,
+            )
+            await self._evict_lru_if_full()
+            new_slot = await self._spawn_locked(
+                username,
+                model=model if model is not None else getattr(old_slot, "model", None),
+                agent_profile=agent_profile,
+                tool_mode=tool_mode,
+                scope_kind=scope_kind,
+                session_project_id=project_id,
+                surface=normalized_surface,
+                canvas_id=normalized_canvas_id,
+                resume_session_id="",
+            )
+            self._slots[slot_key] = new_slot
+            if self._cleanup_task is None or self._cleanup_task.done():
+                self._cleanup_task = asyncio.create_task(self._reaper_loop())
+        if old_slot is not None:
+            await asyncio.shield(self._close_slot(old_slot, remember_session=False))
+        return new_slot.thread
+
+    def mark_user_profile_dirty(self, username: str, agent_profile: str = "main") -> None:
+        """Restart this user's cached worker profile before the next prompt.
+
+        This lets catalog/Skill changes take effect without interrupting the
+        currently streaming turn that may have produced the change.
+        """
+        self._dirty_profiles.add(self._slot_key(username, agent_profile))
+
+    def mark_user_freezone_profiles_dirty(self, username: str) -> None:
+        """Restart all cached Freezone worker profiles for this user on next use."""
+        prefix = f"{username}:freezone:"
+        for key in self._slots:
+            if key.startswith(prefix):
+                self._dirty_profiles.add(key)
 
     async def _spawn_locked(
         self,
         username: str,
         *,
         model: str | None,
+        agent_profile: str,
+        tool_mode: str,
         scope_kind: str,
         session_project_id: str | None,
+        surface: str | None,
+        canvas_id: str | None,
         egress_project_id: str | None = None,
         requester_user_id: str | None = None,
         resume_session_id: str | None = None,
@@ -354,13 +558,17 @@ class HermesPool:
                 f"hermes CLI not found at {cli_path}. "
                 "Run `uv tool install 'hermes-agent[acp]'`."
             )
-        home = ensure_user_hermes_workspace(username)
+        _ensure_supported_hermes_version(cli_path)
+        home = ensure_user_hermes_workspace(
+            username,
+            profile=_workspace_profile_for_agent(agent_profile, tool_mode, surface),
+        )
         worker_id = f"hermes-{uuid.uuid4().hex}"
         token = await get_auth_session_port().create_agent_session(
             username=username,
             scopes=HERMES_DEFAULT_SCOPES,
             ttl_seconds=self._token_ttl_secs,
-            agent_kind="hermes",
+            agent_kind="hermes" if agent_profile == "main" else f"hermes-{agent_profile}",
             worker_id=worker_id,
             current_scope_kind=scope_kind,
             current_project_id=session_project_id,
@@ -370,10 +578,14 @@ class HermesPool:
             home,
             username,
             token,
+            agent_profile=agent_profile,
             project_id=session_project_id,
             egress_project_id=egress_project_id,
             requester_user_id=requester_user_id,
             project_env=project_env,
+            tool_mode=tool_mode,
+            surface=surface,
+            canvas_id=canvas_id,
             authorization=authorization,
         )
         client = HermesSdkClient(
@@ -385,18 +597,40 @@ class HermesPool:
         )
         session_id = (
             resume_session_id
-            or self._session_id_for(username, scope_kind, session_project_id)
+            or self._session_id_for(
+                username, scope_kind, session_project_id, agent_profile, canvas_id
+            )
             or ""
         ).strip()
-        thread = (
-            client.thread_resume(session_id) if session_id else client.thread_start()
-        )
+        resumed_session = bool(session_id)
+        if session_id:
+            try:
+                thread = client.thread_resume(session_id)
+            except Exception as exc:  # noqa: BLE001 - stale Hermes sessions should not break a new turn
+                _log.warning(
+                    "failed to resume hermes session %s for user=%s profile=%s scope=%s project=%s canvas=%s; "
+                    "starting a fresh session: %s",
+                    session_id,
+                    username,
+                    agent_profile,
+                    scope_kind,
+                    session_project_id,
+                    canvas_id,
+                    exc,
+                )
+                self._forget_session(
+                    username, scope_kind, session_project_id, agent_profile, canvas_id
+                )
+                thread = client.thread_start()
+                resumed_session = False
+        else:
+            thread = client.thread_start()
         _log.info(
             "spawned hermes worker for user=%s home=%s agent_session=%s resumed_session=%s",
             username,
             home,
             token.session_id,
-            bool(session_id),
+            resumed_session,
         )
         return _WorkerSlot(
             username=username,
@@ -404,8 +638,12 @@ class HermesPool:
             thread=thread,
             token=token,
             model=model,
+            agent_profile=agent_profile,
+            tool_mode=tool_mode,
             scope_kind=scope_kind,
             project_id=session_project_id,
+            surface=surface,
+            canvas_id=canvas_id,
             gateway_fingerprint=(
                 "" if authorization is not None else effective_gateway_fingerprint()
             ),
@@ -420,26 +658,57 @@ class HermesPool:
         return slot.token.exp <= renew_at
 
     @staticmethod
-    def _scope_key(scope_kind: str, project_id: str | None) -> tuple[str, str | None]:
+    def _slot_key(username: str, agent_profile: str = "main") -> str:
+        profile = (agent_profile or "main").strip() or "main"
+        return username if profile == "main" else f"{username}:{profile}"
+
+    @staticmethod
+    def _scope_key(
+        scope_kind: str,
+        project_id: str | None,
+        agent_profile: str = "main",
+        canvas_id: str | None = None,
+    ) -> tuple[str, str, str | None, str | None]:
         kind = (scope_kind or "home").strip() or "home"
-        return kind, project_id if kind != "home" else None
+        profile = (agent_profile or "main").strip() or "main"
+        scoped_canvas = str(canvas_id or "").strip() or None
+        if not profile.startswith("freezone"):
+            scoped_canvas = None
+        return profile, kind, project_id if kind != "home" else None, scoped_canvas
 
     def _session_id_for(
         self,
         username: str,
         scope_kind: str,
         project_id: str | None,
+        agent_profile: str = "main",
+        canvas_id: str | None = None,
     ) -> str | None:
         return self._session_ids.get(username, {}).get(
-            self._scope_key(scope_kind, project_id)
+            self._scope_key(scope_kind, project_id, agent_profile, canvas_id)
         )
+
+    def _forget_session(
+        self,
+        username: str,
+        scope_kind: str,
+        project_id: str | None,
+        agent_profile: str = "main",
+        canvas_id: str | None = None,
+    ) -> None:
+        sessions = self._session_ids.get(username)
+        if not sessions:
+            return
+        sessions.pop(self._scope_key(scope_kind, project_id, agent_profile, canvas_id), None)
+        if not sessions:
+            self._session_ids.pop(username, None)
 
     def _remember_session(self, slot: _WorkerSlot) -> None:
         session_id = str(getattr(slot.thread, "id", "") or "").strip()
         if not session_id:
             return
         self._session_ids.setdefault(slot.username, {})[
-            self._scope_key(slot.scope_kind, slot.project_id)
+            self._scope_key(slot.scope_kind, slot.project_id, slot.agent_profile, slot.canvas_id)
         ] = session_id
 
     async def _rotate_slot_locked(
@@ -447,9 +716,14 @@ class HermesPool:
         slot: _WorkerSlot,
         *,
         model: str | None,
+        agent_profile: str,
+        tool_mode: str,
         scope_kind: str,
         project_id: str | None,
+        surface: str | None,
+        canvas_id: str | None,
         reason: str,
+        resume_existing_session: bool = True,
     ) -> _WorkerSlot:
         """Replace a running worker with a fresh token/session.
 
@@ -469,19 +743,32 @@ class HermesPool:
         The session identity still follows the caller's scope; only the egress
         identity is inherited, which is exactly why S3 split the two parameters.
         """
-        self._remember_session(slot)
+        if resume_existing_session:
+            self._remember_session(slot)
+        else:
+            self._forget_session(
+                slot.username,
+                slot.scope_kind,
+                slot.project_id,
+                slot.agent_profile,
+                slot.canvas_id,
+            )
         same_scope = self._scope_key(
-            slot.scope_kind, slot.project_id
-        ) == self._scope_key(
-            scope_kind,
-            project_id,
-        )
-        resume_session_id = slot.thread.id if same_scope else None
+            slot.scope_kind,
+            slot.project_id,
+            slot.agent_profile,
+            slot.canvas_id,
+        ) == self._scope_key(scope_kind, project_id, agent_profile, canvas_id)
+        resume_session_id = slot.thread.id if same_scope and resume_existing_session else None
         replacement = await self._spawn_locked(
             slot.username,
             model=model if model is not None else slot.model,
+            agent_profile=agent_profile,
+            tool_mode=tool_mode,
             scope_kind=scope_kind,
             session_project_id=project_id,
+            surface=surface,
+            canvas_id=canvas_id,
             egress_project_id=slot.egress_project_id,
             requester_user_id=slot.requester_user_id,
             resume_session_id=resume_session_id,
@@ -494,8 +781,8 @@ class HermesPool:
             replacement.token.session_id,
             reason,
         )
-        self._slots[slot.username] = replacement
-        await asyncio.shield(self._close_slot(slot))
+        self._slots[self._slot_key(slot.username, agent_profile)] = replacement
+        await asyncio.shield(self._close_slot(slot, remember_session=False))
         return replacement
 
     async def _update_scope_locked(
@@ -554,7 +841,11 @@ class HermesPool:
         username: str,
         token: AgentSessionToken,
         *,
+        agent_profile: str = "main",
         project_id: str | None,
+        tool_mode: str = "default",
+        surface: str | None = None,
+        canvas_id: str | None = None,
         egress_project_id: str | None = None,
         requester_user_id: str | None = None,
         project_env: dict[str, str] | None = None,
@@ -603,12 +894,20 @@ class HermesPool:
             "HOME": str(home),
             "HERMES_HOME": str(home),
             "TMPDIR": str(home / "tmp"),
+            "NOVELVIDEO_OUTPUT_DIR": str(config.OUTPUT_DIR),
+            "NOVELVIDEO_STATE_DIR": str(config.STATE_DIR),
+            "NOVELVIDEO_RUNTIME_DIR": str(config.RUNTIME_DIR),
+            "ST_EDITION": os.environ.get("ST_EDITION", "ce"),
+            "DRAMACLAW_FREEZONE_TOOL_RESULT_DIR": str(home / "tmp" / "freezone-tool-results"),
+            "ST_CONTROL_PLANE_DSN": os.environ.get("ST_CONTROL_PLANE_DSN", ""),
             "DRAMACLAW_USER": username,
             "DRAMACLAW_AGENT_TOKEN": token.value,
             "DRAMACLAW_AGENT_TOKEN_TYPE": "Bearer",
             "DRAMACLAW_AGENT_TOKEN_SESSION_ID": token.session_id,
             "DRAMACLAW_AGENT_TOKEN_EXPIRES_AT": str(token.exp),
             "DRAMACLAW_API_URL": self._api_url,
+            "DRAMACLAW_TOOL_MODE": tool_mode,
+            "DRAMACLAW_CANVAS_COMMAND_BRIDGE_DIR": str(canvas_bridge_dir_for_profile(home, agent_profile)),
             "SUPERTALE_USER": username,
             "SUPERTALE_AGENT_TOKEN": token.value,
             "SUPERTALE_AGENT_TOKEN_TYPE": "Bearer",
@@ -616,6 +915,19 @@ class HermesPool:
             "SUPERTALE_AGENT_TOKEN_EXPIRES_AT": str(token.exp),
             "SUPERTALE_API_URL": self._api_url,
         }
+        if surface:
+            env["DRAMACLAW_CHAT_SURFACE"] = surface
+            env["SUPERTALE_CHAT_SURFACE"] = surface
+        if canvas_id:
+            env["DRAMACLAW_CANVAS_ID"] = canvas_id
+            env["SUPERTALE_CANVAS_ID"] = canvas_id
+        if agent_profile.startswith("freezone"):
+            hook_dir = freezone_python_hook_dir(home)
+            existing_pythonpath = os.environ.get("PYTHONPATH", "").strip()
+            env["PYTHONPATH"] = (
+                f"{hook_dir}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else str(hook_dir)
+            )
+            env["DRAMACLAW_DISABLE_HERMES_SKILL_MANAGE"] = "1"
         if project_id:
             env["DRAMACLAW_PROJECT_ID"] = project_id
             env["DRAMACLAW_PROJECT"] = project_id
@@ -627,6 +939,10 @@ class HermesPool:
         api_key, _base_url = effective_gateway_credentials()
         if api_key:
             env["NEWAPI_API_KEY"] = api_key
+            # Hermes 0.18 can restore older custom-provider sessions through
+            # its generic OpenAI-compatible path, which still looks for this
+            # alias even though new DramaClaw configs use NEWAPI_API_KEY.
+            env["OPENAI_API_KEY"] = api_key
         return env
 
     async def _evict_lru_if_full(self) -> None:
@@ -640,13 +956,20 @@ class HermesPool:
             victim.username,
         )
         await self._close_slot(victim)
-        self._slots.pop(victim.username, None)
+        self._slots.pop(self._slot_key(victim.username, victim.agent_profile), None)
 
     async def _revoke_agent_session(self, token: str) -> None:
         await get_auth_session_port().revoke_agent_session(token)
 
-    async def _close_slot(self, slot: _WorkerSlot, *, strict: bool = False) -> bool:
-        self._remember_session(slot)
+    async def _close_slot(
+        self,
+        slot: _WorkerSlot,
+        *,
+        remember_session: bool = True,
+        strict: bool = False,
+    ) -> bool:
+        if remember_session:
+            self._remember_session(slot)
         failed = False
         try:
             await slot.thread.close()
@@ -678,7 +1001,7 @@ class HermesPool:
                     for v in victims:
                         _log.info("hermes worker idle-killed: user=%s", v.username)
                         await self._close_slot(v)
-                        self._slots.pop(v.username, None)
+                        self._slots.pop(self._slot_key(v.username, v.agent_profile), None)
                     if not self._slots:
                         # Pool empty — exit reaper; next spawn will restart it
                         return
@@ -688,35 +1011,72 @@ class HermesPool:
     async def close_user(self, username: str) -> bool:
         """Programmatically tear down one user's worker (e.g. on logout)."""
         async with self._lock:
-            slot = self._slots.pop(username, None)
+            keys = [key for key, slot in self._slots.items() if slot.username == username]
+            if not keys:
+                return False
+            for key in keys:
+                slot = self._slots.pop(key, None)
+                if slot is not None:
+                    await self._close_slot(slot)
+            return True
+
+    async def close_user_profile(self, username: str, agent_profile: str) -> bool:
+        """Programmatically tear down one user's worker for a single profile."""
+        profile = (agent_profile or "main").strip() or "main"
+        async with self._lock:
+            key = self._slot_key(username, profile)
+            slot = self._slots.pop(key, None)
             if slot is None:
                 return False
             await self._close_slot(slot)
             return True
 
+    async def resolve_permission(
+        self,
+        username: str,
+        agent_profile: str,
+        request_id: str | int,
+        option_id: str,
+    ) -> bool:
+        """Resolve an ACP permission request on an existing worker profile."""
+        profile = (agent_profile or "main").strip() or "main"
+        async with self._lock:
+            slot = self._slots.get(self._slot_key(username, profile))
+            if slot is None:
+                return False
+            return await slot.thread.resolve_permission(request_id, option_id)
+
     async def drain_user(self, username: str) -> bool:
         """Reject new turns and close after the current turn boundary."""
         async with self._lock:
-            slot = self._slots.get(username)
-            if slot is None or slot.state == "closed":
-                return False
-            if slot.state == "draining":
+            drained = False
+            keys = [key for key, slot in self._slots.items() if slot.username == username]
+            for key in keys:
+                slot = self._slots.get(key)
+                if slot is None or slot.state == "closed":
+                    continue
+                if slot.state == "draining":
+                    if slot.active_turns == 0 and await self._close_slot(slot, strict=True):
+                        slot.state = "closed"
+                        self._slots.pop(key, None)
+                    continue
+                slot.state = "draining"
                 if slot.active_turns == 0 and await self._close_slot(slot, strict=True):
                     slot.state = "closed"
-                    self._slots.pop(username, None)
-                return False
-            slot.state = "draining"
-            if slot.active_turns == 0 and await self._close_slot(slot, strict=True):
-                slot.state = "closed"
-                self._slots.pop(username, None)
-            return True
+                    self._slots.pop(key, None)
+                drained = True
+            return drained
 
     async def prewarm(
         self,
         username: str,
         *,
+        agent_profile: str = "main",
+        tool_mode: str = "default",
         scope_kind: str = "home",
         project_id: str | None = None,
+        surface: str | None = None,
+        canvas_id: str | None = None,
     ) -> None:
         """Proactively spawn + warm the user's worker for the given scope.
 
@@ -728,7 +1088,13 @@ class HermesPool:
         """
         try:
             thread = await self.get_for_user(
-                username, scope_kind=scope_kind, project_id=project_id
+                username,
+                agent_profile=agent_profile,
+                tool_mode=tool_mode,
+                scope_kind=scope_kind,
+                project_id=project_id,
+                surface=surface,
+                canvas_id=canvas_id,
             )
         except Exception as e:  # noqa: BLE001 - prewarm must never break chat
             _log.debug("prewarm get_for_user failed for user=%s: %s", username, e)
@@ -741,12 +1107,13 @@ class HermesPool:
         self,
         username: str,
         *,
+        agent_profile: str = "main",
         scope_kind: str,
         project_id: str | None,
     ) -> bool:
         """Update an already-running worker's server-side active scope."""
         async with self._lock:
-            slot = self._slots.get(username)
+            slot = self._slots.get(self._slot_key(username, agent_profile))
             if slot is None:
                 return False
             await self._update_scope_locked(slot, scope_kind, project_id)

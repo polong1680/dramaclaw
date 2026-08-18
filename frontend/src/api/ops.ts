@@ -18,6 +18,218 @@ export interface FreezoneNodeContext {
   modelParams?: Record<string, unknown>;
 }
 
+export type FreezoneRecipeNodeKind = "image" | "video" | "audio" | "text";
+export type FreezoneRecipeCompileMode =
+  | "deterministic"
+  | "memory_cache"
+  | "persistent_cache"
+  | "model"
+  | "timeout_fallback";
+
+export interface FreezoneRecipeCompileMetadata {
+  mode: FreezoneRecipeCompileMode;
+  prompt: string;
+  recipeIds: string[];
+}
+
+export interface FreezoneRecipeCompilePayload {
+  recipeId: string;
+  recipeVersion?: string;
+  recipePipeline?: Array<{ id: string; version?: string }>;
+  skillId?: string;
+  skillVersion?: string;
+  confirmedInputs?: Record<string, unknown>;
+  nodeKind: FreezoneRecipeNodeKind;
+  promptStrategy?: "template" | "user_message" | "previous_output" | "llm_refine";
+  nodePrompt?: string;
+  userGoal?: string;
+  upstreamText?: string;
+  referenceMedia?: Array<{
+    kind: "image" | "video" | "audio";
+    label?: string;
+  }>;
+  onCompileMetadata?: (metadata: FreezoneRecipeCompileMetadata) => void;
+}
+
+const RECIPE_MODEL_TIMEOUT_MS = 10 * 60 * 1000;
+const RECIPE_COMPILE_BATCH_WINDOW_MS = 15;
+const RECIPE_COMPILE_BATCH_MAX_ITEMS = 12;
+
+interface FreezoneRecipeCompileWireData {
+  prompt: string;
+  compile_mode?: FreezoneRecipeCompileMode;
+  recipe_ids?: string[];
+}
+
+interface PendingRecipeCompile {
+  payload: FreezoneRecipeCompilePayload;
+  resolve: (prompt: string) => void;
+  reject: (error: unknown) => void;
+}
+
+const pendingRecipeCompiles: PendingRecipeCompile[] = [];
+let recipeCompileBatchTimer: ReturnType<typeof setTimeout> | null = null;
+let recipeCompileRequestSequence = 0;
+
+function recipeCompileJson(payload: FreezoneRecipeCompilePayload) {
+  return {
+    recipe_id: payload.recipeId,
+    recipe_version: payload.recipeVersion ?? "",
+    ...(payload.recipePipeline?.length
+      ? { recipe_pipeline: payload.recipePipeline }
+      : {}),
+    skill_id: payload.skillId ?? "",
+    skill_version: payload.skillVersion ?? "",
+    confirmed_inputs: payload.confirmedInputs ?? {},
+    node_kind: payload.nodeKind,
+    prompt_strategy: payload.promptStrategy ?? "llm_refine",
+    node_prompt: payload.nodePrompt ?? "",
+    user_goal: payload.userGoal ?? "",
+    upstream_text: payload.upstreamText ?? "",
+    reference_media: payload.referenceMedia ?? [],
+  };
+}
+
+function resolveRecipeCompile(
+  pending: PendingRecipeCompile,
+  data: FreezoneRecipeCompileWireData,
+): void {
+  pending.payload.onCompileMetadata?.({
+    mode: data.compile_mode ?? "model",
+    prompt: data.prompt,
+    recipeIds: Array.isArray(data.recipe_ids)
+      ? data.recipe_ids.filter((item): item is string => typeof item === "string" && item.length > 0)
+      : [
+          pending.payload.recipeId,
+          ...(pending.payload.recipePipeline ?? []).map((item) => item.id),
+        ],
+  });
+  pending.resolve(data.prompt);
+}
+
+async function sendSingleRecipeCompile(pending: PendingRecipeCompile): Promise<void> {
+  try {
+    const data = await apiCall<FreezoneRecipeCompileWireData>("freezone/recipes/compile", {
+      method: "POST",
+      // Prompt compilation invokes the text model before the media task exists.
+      timeout: RECIPE_MODEL_TIMEOUT_MS,
+      json: recipeCompileJson(pending.payload),
+    });
+    resolveRecipeCompile(pending, data);
+  } catch (error) {
+    pending.reject(error);
+  }
+}
+
+async function sendRecipeCompileBatch(batch: PendingRecipeCompile[]): Promise<void> {
+  if (batch.length === 1) {
+    await sendSingleRecipeCompile(batch[0]);
+    return;
+  }
+  const requests = batch.map((pending) => ({
+    requestId: `recipe-compile:${Date.now()}:${recipeCompileRequestSequence++}`,
+    pending,
+  }));
+  try {
+    const data = await apiCall<{
+      items: Array<{
+        request_id: string;
+        ok: boolean;
+        data?: FreezoneRecipeCompileWireData | null;
+        error?: string;
+        retryable?: boolean;
+      }>;
+    }>("freezone/recipes/compile-batch", {
+      method: "POST",
+      timeout: RECIPE_MODEL_TIMEOUT_MS,
+      json: {
+        items: requests.map(({ requestId, pending }) => ({
+          request_id: requestId,
+          ...recipeCompileJson(pending.payload),
+        })),
+      },
+    });
+    const resultsById = new Map(data.items.map((item) => [item.request_id, item]));
+    for (const { requestId, pending } of requests) {
+      const result = resultsById.get(requestId);
+      if (result?.ok && result.data) {
+        resolveRecipeCompile(pending, result.data);
+      } else {
+        const message = result?.error || "Recipe batch compilation returned no result";
+        pending.reject(new Error(result?.retryable ? `HTTP 503: ${message}` : message));
+      }
+    }
+  } catch (error) {
+    const status =
+      error && typeof error === "object" && "status" in error
+        ? Number((error as { status?: unknown }).status)
+        : 0;
+    if (status === 404 || status === 405) {
+      await Promise.all(batch.map((pending) => sendSingleRecipeCompile(pending)));
+      return;
+    }
+    for (const { pending } of requests) pending.reject(error);
+  }
+}
+
+function flushRecipeCompileBatch(): void {
+  if (recipeCompileBatchTimer !== null) {
+    clearTimeout(recipeCompileBatchTimer);
+    recipeCompileBatchTimer = null;
+  }
+  const batch = pendingRecipeCompiles.splice(0, RECIPE_COMPILE_BATCH_MAX_ITEMS);
+  if (batch.length > 0) void sendRecipeCompileBatch(batch);
+  if (pendingRecipeCompiles.length > 0) scheduleRecipeCompileBatch();
+}
+
+function scheduleRecipeCompileBatch(): void {
+  if (pendingRecipeCompiles.length >= RECIPE_COMPILE_BATCH_MAX_ITEMS) {
+    flushRecipeCompileBatch();
+    return;
+  }
+  if (recipeCompileBatchTimer !== null) return;
+  recipeCompileBatchTimer = setTimeout(
+    flushRecipeCompileBatch,
+    RECIPE_COMPILE_BATCH_WINDOW_MS,
+  );
+}
+
+export function compileFreezoneRecipePrompt(
+  payload: FreezoneRecipeCompilePayload,
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    pendingRecipeCompiles.push({ payload, resolve, reject });
+    scheduleRecipeCompileBatch();
+  });
+}
+
+export async function generateFreezoneRecipeText(
+  payload: Omit<FreezoneRecipeCompilePayload, "nodeKind">,
+): Promise<string> {
+  const data = await apiCall<{ content: string }>("freezone/recipes/generate-text", {
+    method: "POST",
+    // Recipe-backed text generation is a model call and can legitimately take
+    // longer than the shared 30s API-client timeout.
+    timeout: RECIPE_MODEL_TIMEOUT_MS,
+    json: {
+      recipe_id: payload.recipeId,
+      recipe_version: payload.recipeVersion ?? "",
+      ...(payload.recipePipeline?.length
+        ? { recipe_pipeline: payload.recipePipeline }
+        : {}),
+      skill_id: payload.skillId ?? "",
+      skill_version: payload.skillVersion ?? "",
+      confirmed_inputs: payload.confirmedInputs ?? {},
+      node_kind: "text",
+      node_prompt: payload.nodePrompt ?? "",
+      user_goal: payload.userGoal ?? "",
+      upstream_text: payload.upstreamText ?? "",
+      reference_media: payload.referenceMedia ?? [],
+    },
+  });
+  return data.content;
+}
+
 /**
  * Map the camelCase node context to the backend's snake_case body fields,
  * emitting keys only when present so legacy callers stay byte-identical.
@@ -657,6 +869,7 @@ export interface FreezoneVideoComposeTrackPayload {
 export interface FreezoneVideoComposePayload {
   title?: string;
   canvasId?: string;
+  nodeId?: string;
   resolution?: FreezoneVideoComposeResolution;
   fps?: number;
   backgroundColor?: string;
@@ -676,6 +889,7 @@ export async function submitFreezoneVideoCompose(
   const body: Record<string, unknown> = {
     title: payload.title ?? "",
     canvas_id: payload.canvasId ?? "",
+    node_id: payload.nodeId ?? "",
     resolution: payload.resolution ?? "1080p",
     fps: payload.fps ?? 30,
     background_color: payload.backgroundColor ?? "#000000",
@@ -786,12 +1000,32 @@ export interface FreezoneStyleTemplate {
   category?: string;
 }
 
+function coerceStyleTemplateList(payload: unknown): FreezoneStyleTemplate[] {
+  // Older backends return a bare list; newer ones wrap it next to `asset_base`.
+  // Accept both, and never hand a non-array to callers that call `.find()`.
+  let candidate: unknown = payload;
+  if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+    const wrapper = candidate as Record<string, unknown>;
+    if (Array.isArray(wrapper.templates)) candidate = wrapper.templates;
+    else if (Array.isArray(wrapper.data)) candidate = wrapper.data;
+    else if (Array.isArray(wrapper.items)) candidate = wrapper.items;
+  }
+  if (!Array.isArray(candidate)) return [];
+  return candidate.filter(
+    (item): item is FreezoneStyleTemplate =>
+      Boolean(item) &&
+      typeof item === "object" &&
+      typeof (item as FreezoneStyleTemplate).id === "string",
+  );
+}
+
 export async function listFreezoneStyleTemplates(
   project: string,
 ): Promise<FreezoneStyleTemplate[]> {
-  return await apiCall<FreezoneStyleTemplate[]>(
+  const payload = await apiCall<unknown>(
     `projects/${encodeURIComponent(project)}/freezone/image/style-templates`,
   );
+  return coerceStyleTemplateList(payload);
 }
 
 // /freezone/image/camera-options ----------------------------------------- //
@@ -841,7 +1075,7 @@ export interface MediaModelRequestSchema {
 export interface FreezoneImageModelInfo {
   /** Opaque database identity used by new billing and task records. */
   catalogId?: string;
-  /** Stable picker id, e.g. `"huimeng/gpt-image-2"`. */
+  /** Stable picker id, e.g. `"newapi_gpt_image2"`. */
   id: string;
   /** Provider tab id (`huimeng` / `openrouter` / `openai`). */
   providerId: FreezoneProvider;
@@ -1758,9 +1992,21 @@ export async function submitFreezoneRelight(
 
 // /freezone/scene-360 ----------------------------------------------------- //
 
+/** @deprecated 全景输出由后端固定为 2:1；保留类型仅兼容旧画布数据。 */
+export type FreezoneScene360AspectRatio = "2:1" | "21:9";
+
+/** @deprecated 全景输出由后端固定为 2:1。 */
+export const FREEZONE_SCENE_360_ASPECT_RATIOS: readonly FreezoneScene360AspectRatio[] =
+  ["2:1", "21:9"];
+
+export const DEFAULT_FREEZONE_SCENE_360_ASPECT_RATIO: FreezoneScene360AspectRatio =
+  "2:1";
+
 export interface FreezoneScene360Payload {
   referenceUrl: string;
   imageSize?: string;
+  /** @deprecated 后端固定输出 2:1，不再把该值写入请求。 */
+  aspectRatio?: FreezoneScene360AspectRatio;
   model?: string;
   /** 媒体模型目录身份，后端据此按目录定价规则计费（与前端报价同口径）。 */
   catalogId?: string;
@@ -1878,6 +2124,7 @@ export type FreezoneTemplateEditMode =
   | "storyboard_25_grid"
   | "cinematic_light_correction"
   | "character_three_view_generation"
+  | "scene_setting_sheet"
   | "image_projection_after_3s"
   | "image_projection_before_5s";
 
@@ -1919,6 +2166,7 @@ export async function submitFreezoneTemplateEdit(
 export interface FreezoneJobResult {
   url: string;
   size: number;
+  cover_url?: string | null;
 }
 
 export async function fetchFreezoneJobResult(
@@ -2064,6 +2312,10 @@ export async function fetchFreezoneAudioReferences(
 export interface FreezoneAudioSpeechPayload {
   /** 要合成的台词 / 旁白文本。 */
   text: string;
+  /** preset 无需参考音频；clone 使用 voiceRef 克隆声音。 */
+  speechMode?: "preset" | "clone";
+  presetModel?: string;
+  presetVoice?: string;
   /** 情绪提示词，留空则用项目解说风格。例："紧张、压低声音、带一点恐惧感"。 */
   emotionPrompt?: string;
   /** 声线引用；不传则用项目默认解说人。 */
@@ -2092,6 +2344,9 @@ export async function submitFreezoneAudioSpeech(
       method: "POST",
       json: {
         text: payload.text,
+        speech_mode: payload.speechMode ?? "clone",
+        preset_model: payload.presetModel ?? "edge-tts",
+        preset_voice: payload.presetVoice ?? "Serena",
         emotion_prompt: payload.emotionPrompt ?? "",
         voice_ref: voiceRefBody,
         target_episode: payload.targetEpisode,

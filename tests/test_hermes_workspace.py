@@ -2,6 +2,14 @@
 
 from __future__ import annotations
 
+import json
+import runpy
+import sys
+import threading
+import types
+from pathlib import Path
+from types import SimpleNamespace
+
 import pytest
 import yaml
 
@@ -39,6 +47,25 @@ def _dramaclaw_provider(config: dict) -> dict:
     )
 
 
+def _hermes_thread() -> hermes_sdk.HermesSdkThread:
+    return hermes_sdk.HermesSdkThread(
+        cli_path=Path("hermes"),
+        cwd=Path("."),
+        env={},
+        model=None,
+        username="admin",
+        session_id="session-a",
+    )
+
+
+def _session_update(update: dict) -> dict:
+    return {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"sessionId": "session-a", "update": update},
+    }
+
+
 @pytest.fixture
 def isolated_workspace(tmp_path, monkeypatch):
     """Redirect DRAMACLAW_ROOT/state and repo-pinned skills to a tmp tree."""
@@ -46,6 +73,7 @@ def isolated_workspace(tmp_path, monkeypatch):
     state_root = repo_root / "state"
     state_root.mkdir(parents=True)
     monkeypatch.setattr(hw, "DRAMACLAW_ROOT", repo_root)
+    monkeypatch.setattr(hw, "_freezone_workflow_skill_items", lambda _username: [])
     monkeypatch.setattr(app_config, "STATE_DIR", str(state_root))
     monkeypatch.setenv("ST_EDITION", "ce")
     monkeypatch.delenv("ST_CONTROL_PLANE_DSN", raising=False)
@@ -76,7 +104,15 @@ def repo_skills(isolated_workspace):
     """Create a fake repo .hermes/skills tree."""
     skills = isolated_workspace / ".hermes" / "skills"
     skills.mkdir(parents=True)
-    for name in ("json-render", "dramaclaw", "other-skill"):
+    for name in (
+        "json-render",
+        "dramaclaw",
+        "freezone",
+        "sketch-correction-worker",
+        "sketch-storyboard-director",
+        "workflows",
+        "other-skill",
+    ):
         (skills / name).mkdir()
         (skills / name / "SKILL.md").write_text(f"# {name}\n")
     return skills
@@ -87,7 +123,7 @@ def repo_plugins(isolated_workspace):
     """Create a fake repo .hermes/plugins tree."""
     plugins = isolated_workspace / ".hermes" / "plugins"
     plugins.mkdir(parents=True)
-    for name in ("dramaclaw", "other-plugin"):
+    for name in ("dramaclaw", "freezone", "other-plugin"):
         (plugins / name).mkdir()
         (plugins / name / "plugin.yaml").write_text(f"name: {name}\n")
     return plugins
@@ -102,22 +138,197 @@ def test_fresh_create_layout(isolated_workspace, repo_skills, repo_plugins):
     assert (home / "skills" / "_user").is_dir()
     # Default allowlist should be symlinked in.
     assert (home / "skills" / "dramaclaw").is_symlink()
+    assert not (home / "skills" / "freezone").exists()
+    assert (home / "skills" / "sketch-correction-worker").is_symlink()
+    assert (home / "skills" / "sketch-storyboard-director").is_symlink()
+    assert not (home / "skills" / "workflows").exists()
     assert not (home / "skills" / "json-render").exists()
     assert not (home / "skills" / "other-skill").exists()
     plugin_link = home / "plugins" / "dramaclaw"
     assert plugin_link.is_symlink()
+    assert not (home / "plugins" / "freezone").exists()
     assert not (home / "plugins" / "other-plugin").exists()
     config = (home / "config.yaml").read_text()
     assert _enabled_toolsets(config) == ["hermes-acp", "memory"]
     assert "    - dramaclaw" in config
+    assert "    - freezone" not in config
     assert "你是虾导" in (home / "SOUL.md").read_text()
     memory = (home / "memories" / "MEMORY.md").read_text()
     assert "虾导在 DramaClaw 会话中面向用户自称“虾导”" in memory
+    assert "不要在普通回复开头自报身份" in memory
     assert "我是虾导，DramaClaw 的小说转视频创作助手。" not in memory
 
 
+def test_freezone_profile_uses_isolated_workspace(isolated_workspace, repo_skills, repo_plugins):
+    home = hw.ensure_user_hermes_workspace("admin", profile="freezone")
+
+    assert home == isolated_workspace / "state" / "admin" / ".hermes-freezone"
+    assert (home / "skills" / "freezone").is_symlink()
+    assert (home / "skills" / "workflows").is_symlink()
+    assert not (home / "skills" / "dramaclaw").exists()
+    assert (home / "plugins" / "freezone").is_symlink()
+    assert not (home / "plugins" / "dramaclaw").exists()
+
+    parsed = yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8"))
+    assert parsed["enabled_toolsets"] == ["hermes-acp", "freezone-acp", "memory"]
+    assert parsed["tools"]["tool_search"]["enabled"] == "off"
+    assert parsed["plugins"]["enabled"] == ["freezone"]
+    assert parsed["tools"]["skill_manage"]["enabled"] == "off"
+    assert "dramaclaw-acp" in parsed["disabled_toolsets"]
+    soul = (home / "SOUL.md").read_text(encoding="utf-8")
+    memory = (home / "memories" / "MEMORY.md").read_text(encoding="utf-8")
+    assert "创意咨询" in soul
+    assert "画布节点、连线、资源和工作流操作" in soul
+    assert "不要在普通回复开头自报身份" in soul
+    assert "FREEZONE_CANVAS_ASSISTANT" in soul
+    assert "command catalog" not in soul
+    assert "只使用 Freezone 画布能力" in memory
+    assert "不得用 DramaClaw 主线工具" in memory
+    assert "创意咨询" not in memory
+    assert "command catalog" not in memory
+    assert len(soul) < 250
+    assert len(memory) < 100
+    assert (hw.freezone_python_hook_dir(home) / "sitecustomize.py").is_file()
+
+
+def test_freezone_sitecustomize_disables_only_skill_manage(
+    isolated_workspace,
+    repo_skills,
+    repo_plugins,
+    monkeypatch,
+):
+    home = hw.ensure_user_hermes_workspace("admin", profile="freezone")
+    sitecustomize = hw.freezone_python_hook_dir(home) / "sitecustomize.py"
+    registered: list[str] = []
+
+    class FakeRegistry:
+        def __init__(self) -> None:
+            self._tools = {"skill_manage": object()}
+            self._lock = threading.RLock()
+
+        def register(self, name: str, **kwargs) -> str:
+            registered.append(name)
+            self._tools[name] = kwargs
+            return name
+
+        def deregister(self, name: str) -> None:
+            self._tools.pop(name, None)
+
+    fake_registry = FakeRegistry()
+    tools_module = types.ModuleType("tools")
+    registry_module = types.ModuleType("tools.registry")
+    registry_module.registry = fake_registry
+    monkeypatch.setitem(sys.modules, "tools", tools_module)
+    monkeypatch.setitem(sys.modules, "tools.registry", registry_module)
+    monkeypatch.setenv("DRAMACLAW_DISABLE_HERMES_SKILL_MANAGE", "1")
+
+    runpy.run_path(str(sitecustomize))
+
+    assert "skill_manage" not in fake_registry._tools
+    assert fake_registry.register("skill_manage") is None
+    assert fake_registry.register("skill_view") == "skill_view"
+    assert registered == ["skill_view"]
+
+
+def test_freezone_profile_materializes_native_workflow_skills(
+    isolated_workspace,
+    repo_skills,
+    repo_plugins,
+    monkeypatch,
+):
+    items = [
+        {
+            "id": "ecommerce-ad",
+            "name": "电商广告",
+            "description": "动态生成电商广告工作流。",
+            "category": "ecommerce",
+            "triggers": {"keywords": ["商品广告", "带货视频"]},
+            "allowed_recipe_ids": ["ecommerce-ad-image"],
+        }
+    ]
+    monkeypatch.setattr(hw, "_freezone_workflow_skill_items", lambda _username: items)
+
+    home = hw.ensure_user_hermes_workspace("admin", profile="freezone")
+    skill_dir = home / "skills" / "ecommerce-ad"
+    content = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+    summaries = hw.list_freezone_hermes_workflow_skills("admin")
+
+    assert "name: ecommerce-ad" in content
+    assert "skill_id=\"ecommerce-ad\"" in content
+    assert "freezone_prepare_workflow_draft" in content
+    assert "freezone_patch_workflow_draft" in content
+    assert "freezone_confirm_workflow_draft" in content
+    assert "freezone_create_workflow_from_intent" not in content
+    assert summaries == [
+        {
+            "id": "ecommerce-ad",
+            "name": "电商广告",
+            "description": "动态生成电商广告工作流。 适用于：商品广告、带货视频。 选择后使用虾画确定性工具生成动态工作流。",
+            "category": "ecommerce",
+            "source": "hermes_native_workflow_skill",
+            "allowed_recipe_ids": ["ecommerce-ad-image"],
+        }
+    ]
+
+    manual_skill = home / "skills" / "manual-skill"
+    manual_skill.mkdir()
+    (manual_skill / "SKILL.md").write_text("# Manual\n", encoding="utf-8")
+    monkeypatch.setattr(hw, "_freezone_workflow_skill_items", lambda _username: [])
+
+    hw.ensure_user_hermes_workspace("admin", profile="freezone")
+
+    assert not skill_dir.exists()
+    assert manual_skill.exists()
+
+
+def test_freezone_profile_preserves_tool_search_disable(
+    isolated_workspace,
+    repo_skills,
+    repo_plugins,
+):
+    home = hw.ensure_user_hermes_workspace("admin", profile="freezone")
+    config_file = home / "config.yaml"
+    parsed = yaml.safe_load(config_file.read_text(encoding="utf-8"))
+    parsed["tools"] = {"tool_search": {"enabled": "off"}}
+    config_file.write_text(yaml.safe_dump(parsed, allow_unicode=True), encoding="utf-8")
+
+    hw.ensure_user_hermes_workspace("admin", profile="freezone")
+
+    updated = yaml.safe_load(config_file.read_text(encoding="utf-8"))
+    assert updated["tools"]["tool_search"]["enabled"] == "off"
+    assert updated["tools"]["skill_manage"]["enabled"] == "off"
+
+
+def test_freezone_profile_refreshes_stale_repo_symlinks(
+    isolated_workspace,
+    repo_skills,
+    repo_plugins,
+):
+    stale_root = isolated_workspace / "stale"
+    stale_skill = stale_root / "skills" / "workflows"
+    stale_plugin = stale_root / "plugins" / "freezone"
+    stale_skill.mkdir(parents=True)
+    stale_plugin.mkdir(parents=True)
+
+    home = isolated_workspace / "state" / "admin" / ".hermes-freezone"
+    (home / "skills").mkdir(parents=True)
+    (home / "plugins").mkdir(parents=True)
+    (home / "skills" / "workflows").symlink_to(stale_skill)
+    (home / "plugins" / "freezone").symlink_to(stale_plugin)
+
+    refreshed = hw.ensure_user_hermes_workspace("admin", profile="freezone")
+
+    assert refreshed == home
+    assert (home / "skills" / "workflows").resolve() == repo_skills / "workflows"
+    assert (home / "plugins" / "freezone").resolve() == repo_plugins / "freezone"
+
+
 def test_hermes_initialize_timeout_allows_cold_start():
-    assert hermes_sdk.INITIALIZE_TIMEOUT == 30.0
+    assert hermes_sdk.INITIALIZE_TIMEOUT == 90.0
+
+
+def test_hermes_stdio_line_limit_allows_large_acp_tool_calls():
+    assert hermes_sdk.HERMES_STDIO_LINE_LIMIT_BYTES >= 4 * 1024 * 1024
 
 
 def test_hermes_stream_timeout_allows_long_active_turns():
@@ -174,54 +385,412 @@ def test_hermes_detects_content_filter_finish_reason():
     assert hermes_sdk._has_content_filter_signal(payload)
 
 
+def test_hermes_translates_thought_plan_and_usage_updates():
+    thread = _hermes_thread()
+
+    thought = thread._translate_notification(
+        _session_update(
+            {
+                "sessionUpdate": "agent_thought_chunk",
+                "content": {"type": "text", "text": "分析画布结构"},
+            }
+        ),
+        "turn-a",
+    )
+    plan = thread._translate_notification(
+        _session_update(
+            {
+                "sessionUpdate": "plan",
+                "entries": [
+                    {"content": "读取资产", "status": "completed", "priority": "medium"},
+                    {"content": "生成分镜", "status": "in_progress", "priority": "high"},
+                ],
+            }
+        ),
+        "turn-a",
+    )
+    usage = thread._translate_notification(
+        _session_update(
+            {"sessionUpdate": "usage_update", "used": 128, "size": 4096}
+        ),
+        "turn-a",
+    )
+
+    assert thought is not None
+    assert thought.type == "thought_delta"
+    assert thought.text == "分析画布结构"
+    assert plan is not None
+    assert plan.type == "plan_update"
+    assert plan.entries == [
+        {"content": "读取资产", "status": "completed", "priority": "medium"},
+        {"content": "生成分镜", "status": "in_progress", "priority": "high"},
+    ]
+    assert usage is not None
+    assert usage.type == "usage_update"
+    assert usage.usage == {"used": 128, "size": 4096}
+
+
+def test_hermes_preserves_tool_call_identity_across_lifecycle_updates():
+    thread = _hermes_thread()
+    tool_started = thread._translate_notification(
+        _session_update(
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-1",
+                "title": "read_file: storyboard.json",
+                "status": "pending",
+                "rawInput": {"path": "storyboard.json"},
+            }
+        ),
+        "turn-a",
+    )
+    tool_completed = thread._translate_notification(
+        _session_update(
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-1",
+                "status": "completed",
+                "rawOutput": {"ok": True},
+            }
+        ),
+        "turn-a",
+    )
+
+    assert tool_started is not None
+    assert tool_started.type == "tool_started"
+    assert tool_started.call_id == "call-1"
+    assert tool_started.name == "read_file"
+    assert tool_started.input == {"path": "storyboard.json"}
+    assert tool_completed is not None
+    assert tool_completed.type == "tool_updated"
+    assert tool_completed.call_id == "call-1"
+    assert tool_completed.name == "read_file"
+    assert tool_completed.input == {"path": "storyboard.json"}
+    assert tool_completed.output == {"ok": True}
+    assert tool_completed.status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_hermes_permission_request_round_trip_uses_selected_acp_option():
+    class _Writer:
+        def __init__(self) -> None:
+            self.data = bytearray()
+
+        def write(self, value: bytes) -> None:
+            self.data.extend(value)
+
+        async def drain(self) -> None:
+            return None
+
+    thread = _hermes_thread()
+    writer = _Writer()
+    thread._proc = SimpleNamespace(stdin=writer)
+    event = thread._translate_notification(
+        {
+            "jsonrpc": "2.0",
+            "id": 71,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "session-a",
+                "toolCall": {
+                    "title": "运行媒体探测",
+                    "rawInput": "ffprobe clip.mp4",
+                },
+                "options": [
+                    {"optionId": "allow-1", "kind": "allow_once", "name": "允许一次"},
+                    {"optionId": "deny-1", "kind": "reject_once", "name": "拒绝"},
+                ],
+            },
+        },
+        "turn-a",
+    )
+
+    assert event is not None
+    assert event.type == "permission_requested"
+    assert event.request_id == 71
+    assert event.text == "运行媒体探测"
+    assert await thread.resolve_permission(71, "allow-1") is True
+    assert json.loads(writer.data.decode("utf-8")) == {
+        "jsonrpc": "2.0",
+        "id": 71,
+        "result": {"outcome": {"outcome": "selected", "optionId": "allow-1"}},
+    }
+    assert await thread.resolve_permission(71, "allow-1") is False
+
+
+@pytest.mark.asyncio
+async def test_hermes_rejects_expired_permission_response(monkeypatch):
+    class _Writer:
+        def __init__(self) -> None:
+            self.data = bytearray()
+
+        def write(self, value: bytes) -> None:
+            self.data.extend(value)
+
+        async def drain(self) -> None:
+            return None
+
+    now = [100.0]
+    monkeypatch.setattr(hermes_sdk.time, "monotonic", lambda: now[0])
+    thread = _hermes_thread()
+    writer = _Writer()
+    thread._proc = SimpleNamespace(stdin=writer)
+    event = thread._translate_notification(
+        {
+            "jsonrpc": "2.0",
+            "id": 72,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "session-a",
+                "toolCall": {"title": "运行命令"},
+                "options": [
+                    {"optionId": "allow_once", "kind": "allow_once", "name": "Allow once"}
+                ],
+            },
+        },
+        "turn-expired",
+    )
+
+    assert event is not None
+    now[0] += hermes_sdk.PERMISSION_REQUEST_TIMEOUT_SECONDS + 1
+    assert await thread.resolve_permission(72, "allow_once") is False
+    assert writer.data == b""
+    assert thread._pending_permissions == {}
+
+
+def test_hermes_clears_pending_permissions_for_completed_turn():
+    thread = _hermes_thread()
+    event = thread._translate_notification(
+        {
+            "jsonrpc": "2.0",
+            "id": 73,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "session-a",
+                "toolCall": {"title": "运行命令"},
+                "options": [
+                    {"optionId": "deny", "kind": "reject_once", "name": "Deny"}
+                ],
+            },
+        },
+        "turn-complete",
+    )
+
+    assert event is not None
+    thread._clear_pending_permissions_for_turn("turn-complete")
+    assert thread._pending_permissions == {}
+
+
 def test_hermes_detects_content_filter_error_text():
     payload = {"error": {"message": "Content filter triggered. Finish reason: 'content_filter'"}}
 
     assert hermes_sdk._has_content_filter_signal(payload)
 
 
-def test_hermes_classifies_dramaclaw_write_tools():
-    assert hermes_sdk._is_dramaclaw_write_tool("dramaclaw_generate_script")
-    assert hermes_sdk._is_dramaclaw_write_tool("dramaclaw_start_single_video")
-    assert not hermes_sdk._is_dramaclaw_write_tool("dramaclaw_pipeline_status")
-    assert not hermes_sdk._is_dramaclaw_write_tool("dramaclaw_get_task")
+def test_hermes_detects_failed_write_in_nested_tool_content():
+    update = {
+        "status": "completed",
+        "rawOutput": {
+            "content": [
+                {
+                    "type": "text",
+                    "text": '{"status_code":422,"ok":false,"error":"body required"}',
+                }
+            ]
+        },
+    }
+
+    assert hermes_sdk._is_failed_tool_update(update) is True
 
 
-def test_hermes_allows_read_tools_after_write_task():
-    assert not hermes_sdk._should_stop_after_write_tool(
-        "dramaclaw_generate_script",
-        "dramaclaw_pipeline_status",
-    )
-    assert not hermes_sdk._should_stop_after_write_tool(
-        "dramaclaw_generate_script",
-        "dramaclaw_get_task",
-    )
+def test_hermes_detects_nested_session_unavailable_error_payload():
+    payload = {
+        "code": -32000,
+        "message": "prompt failed",
+        "data": {
+            "details": [
+                {"message": "prompt: session 5e14b825-b50c-4fed-be9e-aaa2a3882b7e not found"},
+            ],
+        },
+    }
+
+    assert hermes_sdk._is_session_unavailable_error(payload)
 
 
-def test_hermes_stops_second_write_tool_after_write_task():
+def test_hermes_stops_mainline_writes_but_not_freezone_canvas_writes():
     assert hermes_sdk._should_stop_after_write_tool(
         "dramaclaw_generate_script",
         "dramaclaw_start_single_video",
     )
-
-
-def test_hermes_detects_failed_tool_update():
-    assert hermes_sdk._is_failed_tool_update({"status": "failed"})
-    assert hermes_sdk._is_failed_tool_update({"result": {"ok": False}})
-    assert not hermes_sdk._is_failed_tool_update({"status": "completed"})
-
-
-def test_hermes_does_not_mark_read_task_failure_as_first_write_failure():
-    assert not hermes_sdk._should_mark_first_write_failed(
-        "dramaclaw_generate_script",
-        "dramaclaw_get_task",
-        {"result": {"status": "failed", "error": "render failed"}},
+    assert not hermes_sdk._should_stop_after_write_tool(
+        "freezone_emit_canvas_command",
+        "freezone_emit_canvas_command",
     )
-    assert hermes_sdk._should_mark_first_write_failed(
-        "dramaclaw_generate_script",
-        "dramaclaw_generate_script",
-        {"result": {"ok": False, "error": "identity_plan_required"}},
+    assert hermes_sdk._is_freezone_canvas_write_tool("freezone_create_workflow_graph")
+    assert not hermes_sdk._should_stop_after_write_tool(
+        "freezone_emit_canvas_command",
+        "dramaclaw_start_single_video",
     )
+
+
+def test_hermes_keeps_mainline_tool_call_limit_narrow():
+    assert hermes_sdk._turn_tool_call_limit_for_tool("dramaclaw_generate_script") is None
+
+
+def test_hermes_allows_more_freezone_tool_calls():
+    assert hermes_sdk._turn_tool_call_limit_for_tool("freezone_emit_canvas_command") == 20
+    assert hermes_sdk._turn_tool_call_limit_for_tool("freezone_put_agent_catalog_recipe") == 20
+
+
+def test_hermes_tool_call_guard_counts_update_only_calls():
+    guard = hermes_sdk._TurnToolCallGuard()
+
+    for index in range(3):
+        result = guard.observe(
+            hermes_sdk.ChatBackendEvent(
+                type="tool_updated",
+                name="freezone_get_node_detail",
+                call_id=f"call-{index}",
+                input={"node_id": f"node-{index}"},
+                status="completed",
+            )
+        )
+        assert result is None
+
+    assert guard.total == 3
+
+
+def test_hermes_tool_call_guard_does_not_charge_skill_loading_to_action_limit(monkeypatch):
+    monkeypatch.setattr(hermes_sdk, "TURN_TOOL_CALL_LIMIT", 1)
+    guard = hermes_sdk._TurnToolCallGuard()
+
+    assert guard.observe(
+        hermes_sdk.ChatBackendEvent(
+            type="tool_started",
+            name="skill",
+            call_id="skill-a",
+            input={"name": "dramaclaw"},
+        )
+    ) is None
+    assert guard.total == 0
+    assert guard.observe(
+        hermes_sdk.ChatBackendEvent(
+            type="tool_started",
+            name="dramaclaw_pipeline_status",
+            call_id="status-a",
+            input={"episode": 2},
+        )
+    ) is None
+    assert guard.total == 1
+
+
+def test_hermes_tool_call_guard_still_stops_repeated_skill_loading():
+    guard = hermes_sdk._TurnToolCallGuard()
+    stop_message = None
+
+    for index in range(hermes_sdk.REPEATED_READ_TOOL_CALL_LIMIT + 1):
+        stop_message = guard.observe(
+            hermes_sdk.ChatBackendEvent(
+                type="tool_started",
+                name="skill",
+                call_id=f"skill-{index}",
+                input={"name": "dramaclaw"},
+            )
+        )
+
+    assert stop_message is not None
+    assert guard.total == 0
+
+
+def test_hermes_tool_call_guard_reason_is_machine_readable():
+    assert hermes_sdk._tool_call_guard_reason("本轮操作已停止：重复读取同一项状态") == (
+        "repeated_read"
+    )
+    assert hermes_sdk._tool_call_guard_reason("本轮操作已停止：连续调用工具过多") == (
+        "tool_call_limit"
+    )
+
+
+def test_hermes_tool_call_guard_stops_repeated_identical_node_reads():
+    guard = hermes_sdk._TurnToolCallGuard()
+    stop_message = None
+
+    for index in range(hermes_sdk.REPEATED_READ_TOOL_CALL_LIMIT + 1):
+        stop_message = guard.observe(
+            hermes_sdk.ChatBackendEvent(
+                type="tool_updated",
+                name="freezone_get_node_detail",
+                call_id=f"call-{index}",
+                input={"node_id": "node-a"},
+                status="completed",
+            )
+        )
+
+    assert stop_message is not None
+    assert "重复读取同一个画布节点" in stop_message
+
+
+def test_hermes_tool_call_guard_stops_repeated_identical_mainline_reads():
+    guard = hermes_sdk._TurnToolCallGuard()
+    stop_message = None
+
+    for index in range(hermes_sdk.REPEATED_READ_TOOL_CALL_LIMIT + 1):
+        stop_message = guard.observe(
+            hermes_sdk.ChatBackendEvent(
+                type="tool_updated",
+                name="dramaclaw_pipeline_status",
+                call_id=f"call-{index}",
+                input={"episode": 1},
+                status="completed",
+            )
+        )
+
+    assert stop_message is not None
+    assert "重复读取同一项状态" in stop_message
+
+
+def test_hermes_tool_call_guard_allows_distinct_mainline_reads():
+    guard = hermes_sdk._TurnToolCallGuard()
+
+    for index in range(10):
+        assert guard.observe(
+            hermes_sdk.ChatBackendEvent(
+                type="tool_updated",
+                name="dramaclaw_get_episode_media",
+                call_id=f"call-{index}",
+                input={"episode": 1, "beat": index + 1},
+                status="completed",
+            )
+        ) is None
+
+
+def test_hermes_tool_call_guard_does_not_double_count_start_and_update():
+    guard = hermes_sdk._TurnToolCallGuard()
+    started = hermes_sdk.ChatBackendEvent(
+        type="tool_started",
+        name="freezone_get_node_detail",
+        call_id="call-a",
+        input={"node_id": "node-a"},
+    )
+    updated = hermes_sdk.ChatBackendEvent(
+        type="tool_updated",
+        name="freezone_get_node_detail",
+        call_id="call-a",
+        input={"node_id": "node-a"},
+        status="completed",
+    )
+
+    assert guard.observe(started) is None
+    assert guard.observe(updated) is None
+    assert guard.total == 1
+
+
+def test_hermes_freezone_tool_limit_message_uses_freezone_context():
+    message = hermes_sdk._tool_call_limit_stop_message("freezone_put_agent_catalog_recipe")
+
+    assert "虾画" in message
+    assert "虾导" not in message
+    assert "beat" not in message
 
 
 def test_state_root_prefers_env(monkeypatch, tmp_path):
@@ -313,6 +882,8 @@ def test_existing_config_syncs_endpoint_without_persisting_rotated_key(
     hw.ensure_user_hermes_workspace("admin")
     reparsed = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     assert reparsed["enabled_toolsets"] == ["hermes-acp", "memory"]
+    assert reparsed["plugins"]["enabled"] == ["dramaclaw"]
+    assert reparsed["agent"]["max_turns"] == 4
 
 
 def test_hermes_uses_settings_db_newapi_before_root_env(
@@ -336,8 +907,30 @@ def test_hermes_uses_settings_db_newapi_before_root_env(
     assert _dramaclaw_provider(parsed)["base_url"] == "http://custom-gateway/v1"
     assert _dramaclaw_provider(parsed)["key_env"] == "NEWAPI_API_KEY"
     assert "custom-key" not in (home / "config.yaml").read_text(encoding="utf-8")
-    assert "OPENAI_API_KEY" not in env_text
+    assert "NEWAPI_API_KEY=custom-key" in env_text
+    assert "OPENAI_API_KEY=custom-key" in env_text
     assert "root-key" not in env_text
+
+
+def test_hermes_env_syncs_current_newapi_key_and_replaces_stale_openai_key(
+    isolated_workspace, repo_skills, repo_plugins
+):
+    save_official_newapi_key(api_key="current-newapi-key", activate=True)
+    home = isolated_workspace / "state" / "admin" / ".hermes-freezone"
+    home.mkdir(parents=True)
+    (home / ".env").write_text(
+        "OPENAI_API_KEY=stale-test-key\n"
+        "UNRELATED_SECRET=keep-me\n",
+        encoding="utf-8",
+    )
+
+    hw.ensure_user_hermes_workspace("admin", profile="freezone")
+    env_text = (home / ".env").read_text(encoding="utf-8")
+
+    assert "NEWAPI_API_KEY=current-newapi-key" in env_text
+    assert "OPENAI_API_KEY=current-newapi-key" in env_text
+    assert "OPENAI_API_KEY=stale-test-key" not in env_text
+    assert "UNRELATED_SECRET=keep-me" in env_text
 
 
 def test_idempotent_rerun(isolated_workspace, repo_skills, repo_plugins):
@@ -370,7 +963,8 @@ def test_fresh_workspace_does_not_persist_newapi_key(
     assert "api_key" not in config["model"]
     assert _dramaclaw_provider(config)["key_env"] == "NEWAPI_API_KEY"
     assert "test-newapi-key" not in (home / "config.yaml").read_text(encoding="utf-8")
-    assert "OPENAI_API_KEY" not in env_text
+    assert "NEWAPI_API_KEY=test-newapi-key" in env_text
+    assert "OPENAI_API_KEY=test-newapi-key" in env_text
 
 
 def test_existing_inline_key_is_removed_automatically(
@@ -407,7 +1001,7 @@ custom_providers:
     assert _dramaclaw_provider(config)["key_env"] == "NEWAPI_API_KEY"
 
 
-def test_existing_env_is_preserved(
+def test_existing_openai_env_is_synced_to_current_newapi_key(
     isolated_workspace, repo_skills, repo_plugins, monkeypatch
 ):
     (isolated_workspace / ".env").write_text(
@@ -415,14 +1009,22 @@ def test_existing_env_is_preserved(
         encoding="utf-8",
     )
     monkeypatch.setenv("NEWAPI_API_KEY", "root-key")
+    save_official_newapi_key(api_key="root-key", activate=True)
     home = isolated_workspace / "state" / "admin" / ".hermes"
     home.mkdir(parents=True)
-    (home / ".env").write_text("OPENAI_API_KEY=user-key\n", encoding="utf-8")
+    (home / ".env").write_text(
+        "OPENAI_API_KEY=user-key\nOPENAI_BASE_URL=http://old-gateway/v1\n"
+        "OPENROUTER_API_KEY=plugin-key\n",
+        encoding="utf-8",
+    )
 
     hw.ensure_user_hermes_workspace("admin")
     env_text = (home / ".env").read_text(encoding="utf-8")
 
-    assert "OPENAI_API_KEY=user-key" in env_text
+    assert "OPENAI_API_KEY=root-key" in env_text
+    assert "OPENAI_API_KEY=user-key" not in env_text
+    assert "OPENAI_BASE_URL" not in env_text
+    assert "OPENROUTER_API_KEY=plugin-key" in env_text
 
 
 def test_legacy_config_gets_default_plugin_block(isolated_workspace, repo_skills, repo_plugins):
@@ -434,11 +1036,37 @@ def test_legacy_config_gets_default_plugin_block(isolated_workspace, repo_skills
 
     config = (home / "config.yaml").read_text()
     parsed = yaml.safe_load(config)
-    assert _enabled_toolsets(config) == ["hermes-acp"]
+    assert _enabled_toolsets(config) == ["hermes-acp", "memory"]
     assert "plugins:\n  enabled:\n    - dramaclaw" in config
+    assert "    - freezone" not in config
     assert parsed["model"]["default"] == "DC-hermes-LLM"
     assert parsed["model"]["provider"] == "custom:dramaclaw"
     assert _dramaclaw_provider(parsed)["key_env"] == "NEWAPI_API_KEY"
+    assert parsed["agent"]["max_turns"] == 4
+
+
+def test_existing_plugin_block_gets_missing_freezone_plugin(
+    isolated_workspace, repo_skills, repo_plugins
+):
+    home = isolated_workspace / "state" / "admin" / ".hermes"
+    home.mkdir(parents=True)
+    (home / "config.yaml").write_text(
+        "enabled_toolsets:\n"
+        "  - hermes-acp\n"
+        "plugins:\n"
+        "  enabled:\n"
+        "    - dramaclaw\n",
+        encoding="utf-8",
+    )
+
+    hw.ensure_user_hermes_workspace("admin")
+
+    parsed = yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8"))
+    assert set(parsed["plugins"]["enabled"]) == {"dramaclaw"}
+    assert "freezone-acp" not in parsed["enabled_toolsets"]
+    assert parsed["model"]["provider"] == "custom:dramaclaw"
+    assert _dramaclaw_provider(parsed)["key_env"] == "NEWAPI_API_KEY"
+    assert parsed["agent"]["max_turns"] == 4
 
 
 def test_legacy_identity_context_is_migrated(isolated_workspace, repo_skills, repo_plugins):
